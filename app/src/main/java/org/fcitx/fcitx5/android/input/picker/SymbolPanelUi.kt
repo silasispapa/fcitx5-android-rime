@@ -20,6 +20,7 @@ import android.text.TextPaint
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -67,6 +68,7 @@ import org.fcitx.fcitx5.android.utils.rippleDrawable
 import java.util.Locale
 import splitties.dimensions.dp
 import splitties.views.dsl.core.Ui
+import kotlin.math.abs
 
 /**
  * 键盘区内的符号、表情和颜文字浏览器。三种风格共享目录、按键、最近记录与上屏逻辑。
@@ -97,6 +99,9 @@ class SymbolPanelUi(
         const val TAB_PADDING_H_DP = 12
 
         const val GRID_ITEM_HEIGHT_DP = 40
+
+        /** 网格左右滑动切换分组的最小横向位移。 */
+        const val SWIPE_THRESHOLD_DP = 32
         const val SWAN_ITEM_HEIGHT_DP = 44
         const val SWAN_ACTION_WIDTH_DP = 48
         const val SWAN_ACTION_HEIGHT_DP = 44
@@ -122,6 +127,7 @@ class SymbolPanelUi(
     }
 
     private val stylePref = AppPrefs.getInstance().symbols.symbolPanelStyle
+    private val longPressDelay = AppPrefs.getInstance().keyboard.longPressDelay
     private val utilityKeyUpdates = mutableListOf<() -> Unit>()
     private val iconThemeChangeListener = IconThemeManager.OnIconThemeChangeListener {
         refreshThemedIcons()
@@ -553,6 +559,54 @@ class SymbolPanelUi(
             adapter = items
             itemAnimator = null
             overScrollMode = View.OVER_SCROLL_NEVER
+            if (items === gridAdapter) addOnItemTouchListener(GroupSwipeListener())
+        }
+    }
+
+    /**
+     * 网格上左右滑动切换分组：左滑下一组，右滑上一组，两端不循环。
+     *
+     * 横向位移明显大于纵向时才拦截，拦截后格子收到 CANCEL，不会误上屏；
+     * 纵向滚动已开始或长按已触发（如肤色弹窗）时本次触摸不再参与。
+     */
+    private inner class GroupSwipeListener : RecyclerView.SimpleOnItemTouchListener() {
+        private val threshold = ctx.dp(SWIPE_THRESHOLD_DP)
+        private var downX = 0f
+        private var downY = 0f
+        private var downTime = 0L
+        private var tracking = false
+
+        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x
+                    downY = e.y
+                    downTime = e.eventTime
+                    tracking = true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!tracking) return false
+                    if (rv.scrollState != RecyclerView.SCROLL_STATE_IDLE ||
+                        e.eventTime - downTime >= longPressDelay.getValue()
+                    ) {
+                        tracking = false
+                        return false
+                    }
+                    val dx = abs(e.x - downX)
+                    return dx >= threshold && dx > 2 * abs(e.y - downY)
+                }
+                else -> tracking = false
+            }
+            return false
+        }
+
+        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {
+            if (e.actionMasked != MotionEvent.ACTION_UP) return
+            tracking = false
+            val dx = e.x - downX
+            if (abs(dx) < threshold) return
+            val target = selectedIndex + if (dx < 0) 1 else -1
+            if (target in groups.indices) selectGroup(target)
         }
     }
 
