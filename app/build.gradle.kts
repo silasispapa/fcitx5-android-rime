@@ -19,7 +19,7 @@ android {
     namespace = packageBase
 
     defaultConfig {
-        applicationId = "org.fcitx.fcitx5.android.fx.rime"
+        applicationId = "io.github.sandyyur.zhongzhougoose"
         buildConfigField("boolean", "INPUT_DIAGNOSTICS", inputDiagnostics.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appLabel"] = "@string/direct_rime_app_name"
@@ -70,6 +70,8 @@ android {
     androidResources {
         @Suppress("UnstableApiUsage")
         generateLocaleConfig = true
+        // 应用默认资源为简体中文，依赖库的限定语言资源只保留简体中文。
+        localeFilters += "zh-rCN"
     }
 
     testOptions {
@@ -102,6 +104,10 @@ run {
             from(rootProject.file("native/rime-prelude")) { include("key_bindings.yaml", "punctuation.yaml", "symbols.yaml") }
         }
         into("usr/share/opencc") { from(rootProject.file("native/rime-sdk/opencc/data")) }
+        from(rootProject.file("native/rime-sdk/sdk-manifest.json")) {
+            into("bundled")
+            rename { "rime-sdk-manifest.json" }
+        }
     }
     android.sourceSets.getByName("main").assets.setSrcDirs(listOf(directAssets))
     tasks.named<DataDescriptorPlugin.DataDescriptorTask>("generateDataDescriptor") {

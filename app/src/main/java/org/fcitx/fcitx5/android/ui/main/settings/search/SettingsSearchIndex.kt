@@ -111,9 +111,10 @@ object SettingsSearchIndex {
     /** 「输入与候选」：只剩候选栏、候选窗口与语音输入（中州韵设置已移到首页「中州韵引擎」分栏）。 */
     private val P_INPUT =
         listOf(R.string.settings_search_group_android, R.string.settings_group_input)
-    /** 「中州韵引擎」：首页新分栏里的三个入口。 */
+    /** 「中州韵引擎」：首页的引擎设置与方案更新入口。 */
     private val P_RIME =
         listOf(R.string.settings_search_group_android, R.string.settings_home_category_rime_engine)
+    private val P_ENGINE = P_RIME + R.string.rime_settings
     private val P_SCHEME = P_RIME + R.string.wanxiang_group
     private val P_CANDIDATES =
         listOf(R.string.settings_search_group_android, R.string.candidates_window)
@@ -168,7 +169,6 @@ object SettingsSearchIndex {
         R.string.space_long_press_behavior to "space_long_press_behavior",
         R.string.space_key_label_mode to "space_key_label_mode",
         R.string.space_swipe_move_cursor to "space_swipe_move_cursor",
-        R.string.space_swipe_vertical_cursor to "space_swipe_vertical_cursor",
         R.string.show_lang_switch_key to "show_lang_switch_key",
         R.string.allow_ime_in_password_fields to "allow_ime_in_password_fields",
 
@@ -226,9 +226,8 @@ object SettingsSearchIndex {
         R.string.clipboard_limit_local to "clipboard_limit_local",
         R.string.clipboard_suggestion to "clipboard_suggestion",
         R.string.clipboard_mask_sensitive to "clipboard_mask_sensitive",
-        R.string.clipboard_extract_url to "clipboard_extract_url",
-        R.string.clipboard_extract_email to "clipboard_extract_email",
         R.string.clipboard_return_after_paste to "clipboard_return_after_paste",
+        R.string.clipboard_hide_favorites_in_all to "clipboard_hide_favorites_in_all",
         R.string.clipboard_limit_remote to "clipboard_limit_remote",
         R.string.clipboard_limit_media to "clipboard_limit_media",
         R.string.clipboard_suggestion_timeout to "clipboard_item_timeout",
@@ -260,7 +259,8 @@ object SettingsSearchIndex {
         R.string.toolbar_radius to "toolbar_radius",
         R.string.key_border to "key_border",
         R.string.key_border_stroke to "key_border_stroke",
-        R.string.key_ripple_effect to "key_ripple_effect",
+        R.string.key_ripple_mode to "key_ripple_mode",
+        R.string.wide_key_face_icons to "wide_key_face_icons",
         R.string.move_main_text_for_alt_label to "move_main_text_for_alt_label",
         R.string.show_key_alt_labels to "show_key_alt_labels",
         R.string.alt_label_on_side to "alt_label_on_side",
@@ -269,6 +269,7 @@ object SettingsSearchIndex {
         R.string.text_editing_button_radius to "text_editing_button_radius",
         R.string.clipboard_entry_radius to "clipboard_entry_radius",
         R.string.candidate_bar_highlight_radius to "candidate_bar_highlight_radius",
+        R.string.aux_bar_radius to "aux_bar_radius",
         R.string.candidate_bar_highlight_inset to "candidate_bar_highlight_inset",
         R.string.punctuation_position to "punctuation_position",
         R.string.navbar_background to "navbar_background",
@@ -309,7 +310,7 @@ object SettingsSearchIndex {
         // 2026-11-23 从「键盘 · 按键行为」移入「中州韵」页：该开关决定密码框是否交给
         // Rime，只对 Rime 生效。关键词保留改版前用户会搜的说法。
         SettingsSearchEntry(
-            R.string.allow_ime_in_password_fields, P_RIME,
+            R.string.allow_ime_in_password_fields, P_ENGINE,
             listOf(
                 "password", "密码", "mima", "输入法", "中文",
                 "方案", "schema", "rime", "中州韵"
@@ -317,8 +318,8 @@ object SettingsSearchIndex {
             route = rimeRoute(context)
         ),
         SettingsSearchEntry(
-            R.string.rime_engine_variants_title, P_RIME,
-            listOf("rime engine", "引擎变体", "引擎切换", "librime", "so", "插件引擎"),
+            R.string.rime_engine_variants_title, P_ENGINE,
+            listOf("rime engine", "引擎变体", "引擎切换", "librime", "evo", "so", "插件引擎"),
             activityClass = org.fcitx.fcitx5.android.ui.main.settings.im.RimeEngineManagerActivity::class.java
         ),
         SettingsSearchEntry(
@@ -532,13 +533,23 @@ object SettingsSearchIndex {
             route = SettingsRoute.Theme
         ),
         SettingsSearchEntry(
+            R.string.aux_bar_radius, P_THEME,
+            listOf("aux", "辅助栏", "辅助选择栏", "音节", "圆角", "radius", "corner"),
+            route = SettingsRoute.Theme
+        ),
+        SettingsSearchEntry(
             R.string.candidate_bar_highlight_inset, P_THEME,
             listOf("candidate bar highlight padding", "候选栏高亮边距", "高亮边距", "工具栏候选边距"),
             route = SettingsRoute.Theme
         ),
         SettingsSearchEntry(
-            R.string.key_ripple_effect, P_THEME,
-            listOf("ripple", "水波纹", "shuiwewen", "波纹", "涟漪"),
+            R.string.key_ripple_mode, P_THEME,
+            listOf("enable key ripple effect", "spreading ripple", "in-key ripple", "按键内水波纹", "扩散水波纹", "启用按键水波纹特效", "shuibowen", "波纹", "涟漪"),
+            route = SettingsRoute.Theme
+        ),
+        SettingsSearchEntry(
+            R.string.wide_key_face_icons, P_THEME,
+            listOf("wide key icons", "svg", "iconSlot", "宽图标", "键面图标", "双字母"),
             route = SettingsRoute.Theme
         ),
         SettingsSearchEntry(
@@ -682,7 +693,7 @@ object SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             R.string.space_long_press_behavior, P_KEYBOARD,
-            listOf("space", "空格", "kongge", "长按"),
+            listOf("space", "空格", "kongge", "长按", context.getString(R.string.space_behavior_input_method_picker)),
             route = keyboard(BEHAVIOR)
         ),
         SettingsSearchEntry(
@@ -693,11 +704,6 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             R.string.space_swipe_move_cursor, P_KEYBOARD,
             listOf("cursor", "光标", "guangbiao", "划动空格"),
-            route = keyboard(BEHAVIOR)
-        ),
-        SettingsSearchEntry(
-            R.string.space_swipe_vertical_cursor, P_KEYBOARD,
-            listOf("vertical cursor", "上下", "纵向", "上下移动光标", "shangxia"),
             route = keyboard(BEHAVIOR)
         ),
         SettingsSearchEntry(
@@ -985,18 +991,13 @@ object SettingsSearchIndex {
             route = SettingsRoute.Clipboard
         ),
         SettingsSearchEntry(
-            R.string.clipboard_extract_url, P_ANDROID,
-            listOf("url", "link", "网址", "链接", "提取"),
-            route = SettingsRoute.Clipboard
-        ),
-        SettingsSearchEntry(
-            R.string.clipboard_extract_email, P_ANDROID,
-            listOf("email", "mail", "电邮", "邮箱", "提取"),
-            route = SettingsRoute.Clipboard
-        ),
-        SettingsSearchEntry(
             R.string.clipboard_return_after_paste, P_ANDROID,
             listOf("return", "粘贴后返回", "返回"),
+            route = SettingsRoute.Clipboard
+        ),
+        SettingsSearchEntry(
+            R.string.clipboard_hide_favorites_in_all, P_ANDROID,
+            listOf("clipboard favorites", "pinned", "剪贴板收藏", "隐藏收藏", "置顶"),
             route = SettingsRoute.Clipboard
         ),
         SettingsSearchEntry(
@@ -1080,6 +1081,11 @@ object SettingsSearchIndex {
             R.string.browse_user_data_dir, P_DATA,
             listOf("data dir", "用户数据目录", "文件", "目录"),
             route = SettingsRoute.DataBackup
+        ),
+        SettingsSearchEntry(
+            R.string.webdav_sync_title, P_DATA + R.string.webdav_sync_category,
+            listOf("webdav", "用户词库", "同步", "sync", "坚果云", "nutstore", "nextcloud", "备份", "backup"),
+            activityClass = org.fcitx.fcitx5.android.ui.main.settings.behavior.webdav.WebDavSyncActivity::class.java
         ),
 
         SettingsSearchEntry(

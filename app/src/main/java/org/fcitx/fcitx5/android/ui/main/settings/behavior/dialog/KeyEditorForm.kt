@@ -28,6 +28,7 @@ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.theme.SystemColorResourceId
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.data.theme.ThemeMonet
+import org.fcitx.fcitx5.android.input.keyboard.StickyModifier
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.utils.LayoutJsonUtils
 import org.fcitx.fcitx5.android.ui.main.settings.theme.SystemColorResourcePickerDialog
 import org.fcitx.fcitx5.android.ui.main.settings.theme.ThemeColorEditorActivity
@@ -98,7 +99,7 @@ class KeyEditorForm(
             row.tag = section
         }
         listOf(alphabetWeightEdit, layoutSwitchWeightEdit, symbolWeightEdit, macroWeightEdit,
-            simpleWeightEdit, placeholderWeightEdit).forEach { sectionFor(it, 2) }
+            simpleWeightEdit, placeholderWeightEdit, stickyModifierWeightEdit).forEach { sectionFor(it, 2) }
         listOf(nonMacroSwipeLabelEdit, nonMacroSwipeUpLabelEdit, nonMacroSwipeDownLabelEdit,
             macroLongPressLabelEdit).forEach { sectionFor(it, 1) }
         val children = (0 until fieldsContainer.childCount).map(fieldsContainer::getChildAt)
@@ -133,6 +134,12 @@ class KeyEditorForm(
     private var disableWeightEditing: Boolean = false
     private var composeOverrideEditorMode: Boolean = false
     private var hasInitialComposeOverride: Boolean = false
+    private var layoutName: String? = null
+    private var isTextEditingLayout: Boolean = false
+    private val supportedKeyTypes: List<String>
+        get() = KeyboardEditorUiBuilder.KEY_TYPES.filterNot {
+            isTextEditingLayout && it == "StickyModifierKey"
+        }
     private var availableLayoutTargets: List<String> = emptyList()
     private var independentColor: Boolean = false
     private var keyData: MutableMap<String, Any?> = mutableMapOf()
@@ -160,6 +167,13 @@ class KeyEditorForm(
 
     private var numPadLabelEdit: EditText? = null
     private var numPadSymSpinner: Spinner? = null
+
+    private var stickyModifierSpinner: Spinner? = null
+    private var stickyModifierLabelEdit: EditText? = null
+    private var stickyModifierWeightEdit: EditText? = null
+    private var stickyModifierSwipeUpStepsData: List<Any> = emptyList()
+    private var stickyModifierSwipeDownStepsData: List<Any> = emptyList()
+    private var stickyModifierLongPressStepsData: List<Any> = emptyList()
 
     private var symbolLabelEdit: EditText? = null
     private var symbolWeightEdit: EditText? = null
@@ -227,7 +241,7 @@ class KeyEditorForm(
             monetKey = "altTextColorMonet",
             labelRes = R.string.text_keyboard_layout_key_alt_text_color,
             themeColorGetter = { it.altKeyTextColor },
-            supportedTypes = setOf("AlphabetKey", "MacroKey")
+            supportedTypes = setOf("AlphabetKey", "MacroKey", "StickyModifierKey")
         ),
         EditableColorField(
             customKey = "backgroundColor",
@@ -240,6 +254,22 @@ class KeyEditorForm(
             monetKey = "shadowColorMonet",
             labelRes = R.string.text_keyboard_layout_key_shadow_color,
             themeColorGetter = { it.keyShadowColor }
+        ),
+        // 粘滞修饰键点亮时的键面配色。未设置时回落到主题的“选中项”背景/文字色，
+        // 这样新建的粘滞键即使不配颜色也有一段可读的激活外观。
+        EditableColorField(
+            customKey = "activeBackgroundColor",
+            monetKey = "activeBackgroundColorMonet",
+            labelRes = R.string.text_keyboard_layout_key_active_background_color,
+            themeColorGetter = { it.genericActiveBackgroundColor },
+            supportedTypes = setOf("StickyModifierKey")
+        ),
+        EditableColorField(
+            customKey = "activeTextColor",
+            monetKey = "activeTextColorMonet",
+            labelRes = R.string.text_keyboard_layout_key_active_text_color,
+            themeColorGetter = { it.genericActiveForegroundColor },
+            supportedTypes = setOf("StickyModifierKey")
         )
     )
 
@@ -318,6 +348,9 @@ class KeyEditorForm(
     }
 
     private fun readIntentExtras() {
+        layoutName = intent.getStringExtra(EXTRA_LAYOUT_NAME)
+        isTextEditingLayout = layoutName == "text_editor" ||
+            intent.getBooleanExtra(EXTRA_IS_TEXT_EDITING_LAYOUT, false)
         rowIndex = intent.getIntExtra(EXTRA_ROW_INDEX, -1)
         keyIndex = intent.takeIf { it.hasExtra(EXTRA_KEY_INDEX) }?.getIntExtra(EXTRA_KEY_INDEX, -1)?.takeIf { it >= 0 }
         isEditingSubModeLayout = intent.getBooleanExtra(EXTRA_IS_EDITING_SUBMODE_LAYOUT, false)
@@ -356,7 +389,7 @@ class KeyEditorForm(
 
     private fun buildForm() {
         contentContainer.removeAllViews()
-        typeSpinner = uiBuilder.setupTypeSpinner(contentContainer, keyData)
+        typeSpinner = uiBuilder.setupTypeSpinner(contentContainer, keyData, supportedKeyTypes)
         if (lockTypeSelection) {
             typeSpinner.isEnabled = false
             typeSpinner.alpha = 0.6f
@@ -370,7 +403,10 @@ class KeyEditorForm(
         if (!lockTypeSelection) {
             typeSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                    val newType = KeyboardEditorUiBuilder.KEY_TYPES[position]
+                    val option = parent?.getItemAtPosition(position) as? KeyboardEditorUiBuilder.KeyTypeOption
+                        ?: return
+                    if (!option.enabled) return
+                    val newType = option.type
                     if (newType == selectedType) return
                     persistCurrentDraft()
                     selectedType = newType
@@ -409,6 +445,12 @@ class KeyEditorForm(
         layoutSwitchWeightEdit = null
         numPadLabelEdit = null
         numPadSymSpinner = null
+        stickyModifierSpinner = null
+        stickyModifierLabelEdit = null
+        stickyModifierWeightEdit = null
+        stickyModifierSwipeUpStepsData = emptyList()
+        stickyModifierSwipeDownStepsData = emptyList()
+        stickyModifierLongPressStepsData = emptyList()
         symbolLabelEdit = null
         symbolWeightEdit = null
         macroLabelEdit = null
@@ -536,14 +578,17 @@ class KeyEditorForm(
                     layoutSwitchWeightEdit = weightEdit.second
                 }
 
-                addDirectionalSwipeLabelEditors(keyData)
+                val upLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).first, swipeUpDirection)
+                val downLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).second, swipeDownDirection)
+                nonMacroSwipeUpLabelEdit = upLabelEdit.second
+                nonMacroSwipeDownLabelEdit = downLabelEdit.second
 
                 val (swipeUpMacroSteps, swipeDownMacroSteps) = directionalSwipeStepsOf(keyData)
                 nonMacroSwipeUpStepsData = swipeUpMacroSteps
                 nonMacroSwipeDownStepsData = swipeDownMacroSteps
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_up_event),
-                    previewText = buildMacroPreview(swipeUpMacroSteps),
+                addMacroSwipeGroup(
+                    R.string.swipe_up, upLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_up_event,
+                    buildMacroPreview(swipeUpMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -555,10 +600,10 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_down_event),
-                    previewText = buildMacroPreview(swipeDownMacroSteps),
+                )
+                addMacroSwipeGroup(
+                    R.string.swipe_down, downLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_down_event,
+                    buildMacroPreview(swipeDownMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -570,7 +615,7 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
+                )
             }
 
             "SymbolKey" -> {
@@ -589,14 +634,17 @@ class KeyEditorForm(
                     fieldsContainer.addView(weightEdit.first)
                 }
 
-                addDirectionalSwipeLabelEditors(keyData)
+                val upLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).first, swipeUpDirection)
+                val downLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).second, swipeDownDirection)
+                nonMacroSwipeUpLabelEdit = upLabelEdit.second
+                nonMacroSwipeDownLabelEdit = downLabelEdit.second
 
                 val (swipeUpMacroSteps, swipeDownMacroSteps) = directionalSwipeStepsOf(keyData)
                 nonMacroSwipeUpStepsData = swipeUpMacroSteps
                 nonMacroSwipeDownStepsData = swipeDownMacroSteps
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_up_event),
-                    previewText = buildMacroPreview(swipeUpMacroSteps),
+                addMacroSwipeGroup(
+                    R.string.swipe_up, upLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_up_event,
+                    buildMacroPreview(swipeUpMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -608,10 +656,10 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_down_event),
-                    previewText = buildMacroPreview(swipeDownMacroSteps),
+                )
+                addMacroSwipeGroup(
+                    R.string.swipe_down, downLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_down_event,
+                    buildMacroPreview(swipeDownMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -623,7 +671,7 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
+                )
             }
 
             "MacroKey" -> {
@@ -638,8 +686,10 @@ class KeyEditorForm(
                 (longPressLabelEdit.first.getChildAt(0) as com.google.android.material.textfield.TextInputLayout).placeholderText =
                     getString(R.string.text_keyboard_layout_longpress_label_fallback_hint)
                 fieldsContainer.addView(labelEdit.first)
-                addDirectionalSwipeLabelEditors(keyData)
-                fieldsContainer.addView(longPressLabelEdit.first)
+                val upLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).first, swipeUpDirection)
+                val downLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).second, swipeDownDirection)
+                nonMacroSwipeUpLabelEdit = upLabelEdit.second
+                nonMacroSwipeDownLabelEdit = downLabelEdit.second
                 if (!disableWeightEditing) {
                     val weightEdit = uiBuilder.createEditField(
                         getString(R.string.text_keyboard_layout_key_weight),
@@ -689,9 +739,8 @@ class KeyEditorForm(
                 macroSwipeDownStepsData = swipeDownMacroSteps
                 macroLongPressStepsData = longPressMacroSteps
 
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_tap_event),
-                    previewText = buildMacroPreview(tapMacroSteps),
+                addMacroTapGroup(
+                    buildMacroPreview(tapMacroSteps),
                     onClick = {
                         openMacroEditor(macroTapStepsData, getString(R.string.text_keyboard_layout_macro_tap_event), SLOT_TAP) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -702,41 +751,10 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
+                )
 
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_up_event),
-                    previewText = buildMacroPreview(swipeUpMacroSteps),
-                    onClick = {
-                        openMacroEditor(macroSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
-                            val draft = buildDraftKeyData()
-                            macroSwipeUpStepsData = newSteps
-                            applyDirectionalSwipeDraft(draft, macroSwipeUpStepsData, macroSwipeDownStepsData)
-                            keyData = draft
-                            rebuildFields()
-                            updateActionButtonState()
-                        }
-                    }
-                ).forEach { fieldsContainer.addView(it) }
-
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_down_event),
-                    previewText = buildMacroPreview(swipeDownMacroSteps),
-                    onClick = {
-                        openMacroEditor(macroSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
-                            val draft = buildDraftKeyData()
-                            macroSwipeDownStepsData = newSteps
-                            applyDirectionalSwipeDraft(draft, macroSwipeUpStepsData, macroSwipeDownStepsData)
-                            keyData = draft
-                            rebuildFields()
-                            updateActionButtonState()
-                        }
-                    }
-                ).forEach { fieldsContainer.addView(it) }
-
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_longpress_event),
-                    previewText = buildMacroPreview(longPressMacroSteps),
+                addMacroLongPressGroup(
+                    longPressLabelEdit.first, buildMacroPreview(longPressMacroSteps),
                     onClick = {
                         openMacroEditor(macroLongPressStepsData, getString(R.string.text_keyboard_layout_macro_longpress_event), SLOT_LONG_PRESS) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -747,7 +765,37 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
+                )
+
+                addMacroSwipeGroup(
+                    R.string.swipe_up, upLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_up_event,
+                    buildMacroPreview(swipeUpMacroSteps),
+                    onClick = {
+                        openMacroEditor(macroSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
+                            val draft = buildDraftKeyData()
+                            macroSwipeUpStepsData = newSteps
+                            applyDirectionalSwipeDraft(draft, macroSwipeUpStepsData, macroSwipeDownStepsData)
+                            keyData = draft
+                            rebuildFields()
+                            updateActionButtonState()
+                        }
+                    }
+                )
+
+                addMacroSwipeGroup(
+                    R.string.swipe_down, downLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_down_event,
+                    buildMacroPreview(swipeDownMacroSteps),
+                    onClick = {
+                        openMacroEditor(macroSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
+                            val draft = buildDraftKeyData()
+                            macroSwipeDownStepsData = newSteps
+                            applyDirectionalSwipeDraft(draft, macroSwipeUpStepsData, macroSwipeDownStepsData)
+                            keyData = draft
+                            rebuildFields()
+                            updateActionButtonState()
+                        }
+                    }
+                )
             }
 
             "CapsKey", "ReturnKey", "BackspaceKey" -> {
@@ -760,14 +808,17 @@ class KeyEditorForm(
                     fieldsContainer.addView(weightEdit.first)
                 }
 
-                addDirectionalSwipeLabelEditors(keyData)
+                val upLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).first, swipeUpDirection)
+                val downLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).second, swipeDownDirection)
+                nonMacroSwipeUpLabelEdit = upLabelEdit.second
+                nonMacroSwipeDownLabelEdit = downLabelEdit.second
 
                 val (swipeUpMacroSteps, swipeDownMacroSteps) = directionalSwipeStepsOf(keyData)
                 nonMacroSwipeUpStepsData = swipeUpMacroSteps
                 nonMacroSwipeDownStepsData = swipeDownMacroSteps
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_up_event),
-                    previewText = buildMacroPreview(swipeUpMacroSteps),
+                addMacroSwipeGroup(
+                    R.string.swipe_up, upLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_up_event,
+                    buildMacroPreview(swipeUpMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -779,10 +830,10 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
-                createMacroEditorButton(
-                    title = getString(R.string.text_keyboard_layout_macro_swipe_down_event),
-                    previewText = buildMacroPreview(swipeDownMacroSteps),
+                )
+                addMacroSwipeGroup(
+                    R.string.swipe_down, downLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_down_event,
+                    buildMacroPreview(swipeDownMacroSteps),
                     onClick = {
                         openMacroEditor(nonMacroSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
                             val draft = buildDraftKeyData()
@@ -794,7 +845,7 @@ class KeyEditorForm(
                             updateActionButtonState()
                         }
                     }
-                ).forEach { fieldsContainer.addView(it) }
+                )
             }
 
             "CommaKey", "LanguageKey" -> {
@@ -919,6 +970,106 @@ class KeyEditorForm(
                 }
             }
 
+            "StickyModifierKey" -> {
+                val currentModifier = StickyModifier.fromJson(keyData["modifier"] as? String)
+                    ?: StickyModifier.Ctrl
+                stickyModifierSpinner = uiBuilder.createStickyModifierSpinner(
+                    fieldsContainer,
+                    currentModifier.jsonName
+                )
+                val labelEdit = uiBuilder.createEditField(
+                    getString(R.string.text_keyboard_layout_key_label),
+                    keyData["label"] as? String ?: currentModifier.defaultLabel
+                )
+                stickyModifierLabelEdit = labelEdit.second
+                fieldsContainer.addView(labelEdit.first)
+                val upLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).first, swipeUpDirection)
+                val downLabelEdit = createSwipeDirectionLabelEditor(directionalSwipeLabelsOf(keyData).second, swipeDownDirection)
+                nonMacroSwipeUpLabelEdit = upLabelEdit.second
+                nonMacroSwipeDownLabelEdit = downLabelEdit.second
+                stickyModifierSpinner?.onItemSelectedListener =
+                    object : android.widget.AdapterView.OnItemSelectedListener {
+                        private var selectedModifier = currentModifier
+                        override fun onItemSelected(
+                            parent: android.widget.AdapterView<*>?,
+                            view: android.view.View?,
+                            position: Int,
+                            id: Long
+                        ) {
+                            val modifier = parent?.getItemAtPosition(position) as? StickyModifier ?: return
+                            if (modifier == selectedModifier) return
+                            selectedModifier = modifier
+                            val current = stickyModifierLabelEdit?.text?.toString().orEmpty()
+                            val synced = current.isEmpty() ||
+                                StickyModifier.entries.any { it.defaultLabel == current }
+                            if (synced) stickyModifierLabelEdit?.setText(modifier.defaultLabel)
+                            updateActionButtonState()
+                        }
+                        override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {
+                            updateActionButtonState()
+                        }
+                    }
+                if (!disableWeightEditing) {
+                    val weightEdit = uiBuilder.createEditField(
+                        getString(R.string.text_keyboard_layout_key_weight),
+                        (keyData["weight"] as? Number)?.toString() ?: ""
+                    )
+                    stickyModifierWeightEdit = weightEdit.second
+                    fieldsContainer.addView(weightEdit.first)
+                }
+
+                val (stickySwipeUpSteps, stickySwipeDownSteps) = directionalSwipeStepsOf(keyData)
+                val stickyLongPressSteps = macroStepsOf(keyData["longPress"])
+                stickyModifierSwipeUpStepsData = stickySwipeUpSteps
+                stickyModifierSwipeDownStepsData = stickySwipeDownSteps
+                stickyModifierLongPressStepsData = stickyLongPressSteps
+
+                addMacroSwipeGroup(
+                    R.string.swipe_up, upLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_up_event,
+                    buildMacroPreview(stickySwipeUpSteps),
+                    onClick = {
+                        openMacroEditor(stickyModifierSwipeUpStepsData, getString(R.string.text_keyboard_layout_macro_swipe_up_event), SLOT_SWIPE_UP) { newSteps ->
+                            val draft = buildDraftKeyData()
+                            stickyModifierSwipeUpStepsData = newSteps
+                            applyDirectionalSwipeDraft(draft, stickyModifierSwipeUpStepsData, stickyModifierSwipeDownStepsData)
+                            appendDirectionalSwipeLabels(draft)
+                            keyData = draft
+                            rebuildFields()
+                            updateActionButtonState()
+                        }
+                    }
+                )
+                addMacroSwipeGroup(
+                    R.string.swipe_down, downLabelEdit.first, R.string.text_keyboard_layout_macro_swipe_down_event,
+                    buildMacroPreview(stickySwipeDownSteps),
+                    onClick = {
+                        openMacroEditor(stickyModifierSwipeDownStepsData, getString(R.string.text_keyboard_layout_macro_swipe_down_event), SLOT_SWIPE_DOWN) { newSteps ->
+                            val draft = buildDraftKeyData()
+                            stickyModifierSwipeDownStepsData = newSteps
+                            applyDirectionalSwipeDraft(draft, stickyModifierSwipeUpStepsData, stickyModifierSwipeDownStepsData)
+                            appendDirectionalSwipeLabels(draft)
+                            keyData = draft
+                            rebuildFields()
+                            updateActionButtonState()
+                        }
+                    }
+                )
+                addMacroLongPressGroup(
+                    null, buildMacroPreview(stickyLongPressSteps),
+                    onClick = {
+                        openMacroEditor(stickyModifierLongPressStepsData, getString(R.string.text_keyboard_layout_macro_longpress_event), SLOT_LONG_PRESS) { newSteps ->
+                            val draft = buildDraftKeyData()
+                            stickyModifierLongPressStepsData = newSteps
+                            if (newSteps.isEmpty()) draft.remove("longPress")
+                            else draft["longPress"] = mapOf("macro" to newSteps)
+                            keyData = draft
+                            rebuildFields()
+                            updateActionButtonState()
+                        }
+                    }
+                )
+            }
+
             "MiniSpaceKey" -> {
                 if (!disableWeightEditing) {
                     val weightEdit = uiBuilder.createEditField(
@@ -978,8 +1129,12 @@ class KeyEditorForm(
             for (i in appearanceStart until fieldsContainer.childCount) fieldsContainer.getChildAt(i).tag = 2
             // 空白占位键不显示「合成态按键」入口：它不可点击，永远进不了合成态，
             // 那个入口只会误导用户去配一个永远不会生效的东西。
+            // 粘滞修饰键同理：合成态会整键换成另一套定义，粘滞状态与它互斥，
+            // 配置出来的覆盖只会在打字中途把修饰键变成别的键。
             val start = fieldsContainer.childCount
-            if (selectedType != "PlaceholderKey") renderComposeOverrideEditorEntry()
+            if (selectedType != "PlaceholderKey" && selectedType != "StickyModifierKey") {
+                renderComposeOverrideEditorEntry()
+            }
             for (i in start until fieldsContainer.childCount) fieldsContainer.getChildAt(i).tag = 1
         } else {
             val start = fieldsContainer.childCount
@@ -1125,6 +1280,8 @@ class KeyEditorForm(
             editorData["independentColor"] = false
         }
         val intent = Intent(this, KeyEditorActivity::class.java).apply {
+            putExtra(EXTRA_LAYOUT_NAME, layoutName)
+            putExtra(EXTRA_IS_TEXT_EDITING_LAYOUT, isTextEditingLayout)
             putExtra(EXTRA_KEY_DATA, toSerializableMap(editorData))
             putExtra(EXTRA_BASE_KEY_COLOR_DATA, toSerializableMap(keyColorOverrides))
             putExtra(EXTRA_ROW_INDEX, -1)
@@ -1149,6 +1306,8 @@ class KeyEditorForm(
             .onSuccess { outState.putSerializable(STATE_DRAFT_KEY_DATA, it) }
             .onFailure { android.util.Log.w(TAG, "Failed to save draft key data", it) }
         outState.putString(STATE_PENDING_MACRO_EVENT, pendingMacroEventType)
+        outState.putBoolean(STATE_PLACEHOLDER_CUSTOM_COLOR, placeholderCustomColor)
+        outState.putBoolean(STATE_INDEPENDENT_COLOR, independentColor)
         outState.putString(STATE_BASELINE, baselineKeySnapshot)
     }
 
@@ -1158,6 +1317,16 @@ class KeyEditorForm(
             ?: return
         keyData = draft.toMutableMap()
         keyColorOverrides = extractColorOverrides(keyData)
+        placeholderCustomColor = if (state.containsKey(STATE_PLACEHOLDER_CUSTOM_COLOR)) {
+            state.getBoolean(STATE_PLACEHOLDER_CUSTOM_COLOR)
+        } else {
+            keyData["transparent"] == false || keyColorOverrides.isNotEmpty()
+        }
+        independentColor = if (state.containsKey(STATE_INDEPENDENT_COLOR)) {
+            state.getBoolean(STATE_INDEPENDENT_COLOR)
+        } else {
+            keyData["independentColor"] as? Boolean ?: false
+        }
         selectedType = keyData["type"] as? String ?: selectedType
         composeOverrideData = (keyData["composeOverride"] as? Map<*, *>)?.let { map ->
             map.entries.associate { (k, v) -> k.toString() to v }.toMutableMap()
@@ -1219,7 +1388,13 @@ class KeyEditorForm(
         else draft.remove("swipeDown")
     }
 
-    private fun addDirectionalSwipeLabelEditors(keyData: Map<String, Any?>) {
+    private val swipeUpDirection: Pair<Int, Int>
+        get() = R.string.text_keyboard_layout_swipe_up_label to R.string.text_keyboard_layout_macro_swipe_up_event
+
+    private val swipeDownDirection: Pair<Int, Int>
+        get() = R.string.text_keyboard_layout_swipe_down_label to R.string.text_keyboard_layout_macro_swipe_down_event
+
+    private fun directionalSwipeLabelsOf(keyData: Map<String, Any?>): Pair<String, String> {
         val hasDirectionalLabel = keyData.containsKey("swipeUpLabel") || keyData.containsKey("swipeDownLabel")
         val legacyLabel = if (keyData["type"] == "MacroKey") {
             keyData["altLabel"] as? String
@@ -1230,18 +1405,33 @@ class KeyEditorForm(
             ?: if (!hasDirectionalLabel && !legacySwipeToDown(keyData)) legacyLabel.orEmpty() else ""
         val downLabel = keyData["swipeDownLabel"] as? String
             ?: if (!hasDirectionalLabel && legacySwipeToDown(keyData)) legacyLabel.orEmpty() else ""
-        val up = uiBuilder.createEditField(
-            getString(R.string.text_keyboard_layout_swipe_up_label),
-            upLabel
-        )
-        val down = uiBuilder.createEditField(
-            getString(R.string.text_keyboard_layout_swipe_down_label),
-            downLabel
-        )
-        nonMacroSwipeUpLabelEdit = up.second
-        nonMacroSwipeDownLabelEdit = down.second
-        fieldsContainer.addView(up.first)
-        fieldsContainer.addView(down.first)
+        return upLabel to downLabel
+    }
+
+    /**
+     * 上划 / 下划方向标签共用的输入行。
+     *
+     * 分组卡片里方向标题已经写明是哪个方向，这里不再重复字段名，只用占位符提示"留空沿用上划/下划动作"。
+     */
+    private fun createSwipeDirectionLabelEditor(value: String, direction: Pair<Int, Int>): Pair<View, EditText> {
+        val (labelRes, eventRes) = direction
+        val field = com.google.android.material.textfield.TextInputLayout(
+            android.view.ContextThemeWrapper(this, R.style.ThemeOverlay_Fcitx_KeyboardEditor)
+        ).apply {
+            hint = getString(labelRes)
+            placeholderText = getString(R.string.text_keyboard_layout_directional_label_hint)
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+        val edit = com.google.android.material.textfield.TextInputEditText(field.context).apply {
+            contentDescription = getString(eventRes)
+            setText(value)
+            minHeight = dp(56)
+            isSingleLine = true
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(-1, -2)
+        }
+        field.addView(edit)
+        return field to edit
     }
 
     private fun appendDirectionalSwipeLabels(draft: MutableMap<String, Any?>) {
@@ -1744,6 +1934,26 @@ class KeyEditorForm(
                 }
             }
 
+            "StickyModifierKey" -> {
+                val modifier = stickyModifierSpinner?.selectedItem as? StickyModifier
+                    ?: StickyModifier.Ctrl
+                draft["modifier"] = modifier.jsonName
+                val label = stickyModifierLabelEdit?.text?.toString()
+                    ?.ifEmpty { modifier.defaultLabel }
+                    .orEmpty()
+                if (label.isNotEmpty()) draft["label"] = label
+                appendDirectionalSwipeLabels(draft)
+                if (!disableWeightEditing) {
+                    parseWeight(stickyModifierWeightEdit?.text?.toString())?.let { draft["weight"] = it }
+                }
+                applyDirectionalSwipeDraft(draft, stickyModifierSwipeUpStepsData, stickyModifierSwipeDownStepsData)
+                if (stickyModifierLongPressStepsData.isNotEmpty()) {
+                    draft["longPress"] = mapOf("macro" to stickyModifierLongPressStepsData)
+                } else {
+                    draft.remove("longPress")
+                }
+            }
+
             "MiniSpaceKey" -> {
                 if (!disableWeightEditing) {
                     parseWeight(simpleWeightEdit?.text?.toString())?.let { draft["weight"] = it }
@@ -1768,6 +1978,9 @@ class KeyEditorForm(
         // 用户只改宽度或动作时，保存后不该连带清掉这个键的主题图标（含嵌套合成态编辑器的入口）。
         keyData["iconSlot"]?.let { draft["iconSlot"] = it }
         if (!composeOverrideEditorMode) {
+            listOf("column", "columnSpan", "rowSpan").forEach { field ->
+                keyData[field]?.let { draft[field] = it }
+            }
             // Row height stays in row settings; the split boundary can also be edited on this key.
             keyData["rowHeightPercent"]?.let { draft["rowHeightPercent"] = it }
             if (splitAfterCheckBox?.isChecked == true) draft["splitAfter"] = true
@@ -1806,10 +2019,70 @@ class KeyEditorForm(
         }
     }
 
+    private fun addMacroSwipeGroup(direction: Int, label: View, event: Int, summary: String, onClick: () -> Unit) {
+        val arrow = if (direction == R.string.swipe_up) R.drawable.ic_baseline_arrow_upward_24 else R.drawable.ic_baseline_arrow_downward_24
+        addMacroGroup(getString(direction), arrow) {
+            addView(label)
+            createMacroEditorButton(getString(event), summary, onClick, grouped = true).forEach { addView(it) }
+        }
+    }
+
+    private fun addMacroTapGroup(summary: String, onClick: () -> Unit) {
+        addMacroGroup(getString(R.string.text_keyboard_layout_macro_tap_event), null) {
+            createMacroEditorButton(getString(R.string.text_keyboard_layout_macro_tap_event), summary, onClick, grouped = true)
+                .forEach { addView(it) }
+        }
+    }
+
+    private fun addMacroLongPressGroup(label: View?, summary: String, onClick: () -> Unit) {
+        addMacroGroup(getString(R.string.text_keyboard_layout_macro_longpress_event), android.R.drawable.ic_menu_more) {
+            if (label != null) addView(label)
+            createMacroEditorButton(getString(R.string.text_keyboard_layout_macro_longpress_event), summary, onClick, grouped = true)
+                .forEach { addView(it) }
+        }
+    }
+
+    /**
+     * 一种触发方式（点击 / 长按 / 上划 / 下划）的统一卡片。
+     *
+     * 同一种事件的所有字段必须放在同一张带底色的卡片里：只给其中一两种加底色，会让用户以为
+     * 没有底色的那些"也属于旁边那一组"，或者干脆看不出它们可编辑。
+     */
+    private fun addMacroGroup(title: String, iconRes: Int?, content: LinearLayout.() -> Unit) {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(4))
+            addView(TextView(this@KeyEditorForm).apply {
+                text = title
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
+                setTextColor(settingsColor(com.google.android.material.R.attr.colorOnSurface))
+                if (iconRes != null) {
+                    val arrow = context.getDrawable(iconRes)?.mutate()
+                    arrow?.setBounds(0, 0, dp(16), dp(16))
+                    arrow?.setTint(currentTextColor)
+                    setCompoundDrawablesRelative(arrow, null, null, null)
+                    compoundDrawablePadding = dp(6)
+                }
+                gravity = Gravity.CENTER_VERTICAL
+                androidx.core.view.ViewCompat.setAccessibilityHeading(this, true)
+            })
+            content()
+        }
+        // 分节卡片本身是 colorSurfaceBright，分组用主题自带的容器色落在下一层：
+        // 点击、长按、上划、下划四个动作因此都有同一层级的视觉分隔，不再只有上下滑显出底色。
+        // 不再在半透明的前景色上叠底色——那是灰色，会脱离主题调色板（莫奈/自定义主题）。
+        val card = EditorUi.card(this, body).apply {
+            tag = 1
+            setCardBackgroundColor(settingsColor(com.google.android.material.R.attr.colorSurfaceContainer))
+        }
+        fieldsContainer.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+    }
+
     private fun createMacroEditorButton(
         title: String,
         previewText: String,
-        onClick: () -> Unit
+        onClick: () -> Unit,
+        grouped: Boolean = false
     ): List<View> {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1817,9 +2090,9 @@ class KeyEditorForm(
             minimumHeight = dp(48)
             tag = 1
             addView(TextView(this@KeyEditorForm).apply {
-                text = title
+                text = if (grouped) getString(R.string.layout_editor_actions) else title
                 textSize = 13f
-            }, LinearLayout.LayoutParams(dp(88), wrapContent))
+            }, LinearLayout.LayoutParams(if (grouped) wrapContent else dp(88), wrapContent))
             addView(TextView(this@KeyEditorForm).apply {
                 text = previewText
                 textSize = 13f
@@ -1873,7 +2146,8 @@ class KeyEditorForm(
      */
     private fun applyMacroStepsToSlot(slot: String, steps: List<Any>) {
         val draft = buildDraftKeyData()
-        val isMacroKey = keyData["type"] == "MacroKey"
+        val isMacroKey = selectedType == "MacroKey"
+        val isStickyModifierKey = selectedType == "StickyModifierKey"
         when (slot) {
             SLOT_TAP -> {
                 macroTapStepsData = steps
@@ -1887,6 +2161,14 @@ class KeyEditorForm(
                         macroSwipeUpStepsData,
                         macroSwipeDownStepsData
                     )
+                } else if (isStickyModifierKey) {
+                    stickyModifierSwipeUpStepsData = steps
+                    applyDirectionalSwipeDraft(
+                        draft,
+                        stickyModifierSwipeUpStepsData,
+                        stickyModifierSwipeDownStepsData
+                    )
+                    appendDirectionalSwipeLabels(draft)
                 } else {
                     nonMacroSwipeUpStepsData = steps
                     appendDirectionalSwipeLabels(draft)
@@ -1905,6 +2187,14 @@ class KeyEditorForm(
                         macroSwipeUpStepsData,
                         macroSwipeDownStepsData
                     )
+                } else if (isStickyModifierKey) {
+                    stickyModifierSwipeDownStepsData = steps
+                    applyDirectionalSwipeDraft(
+                        draft,
+                        stickyModifierSwipeUpStepsData,
+                        stickyModifierSwipeDownStepsData
+                    )
+                    appendDirectionalSwipeLabels(draft)
                 } else {
                     nonMacroSwipeDownStepsData = steps
                     appendDirectionalSwipeLabels(draft)
@@ -1920,8 +2210,14 @@ class KeyEditorForm(
                 if (steps.isNotEmpty()) draft["swipe"] = mapOf("macro" to steps) else draft.remove("swipe")
             }
             SLOT_LONG_PRESS -> {
-                macroLongPressStepsData = steps
-                draft["longPress"] = mapOf("macro" to steps)
+                if (isStickyModifierKey) {
+                    stickyModifierLongPressStepsData = steps
+                    if (steps.isEmpty()) draft.remove("longPress")
+                    else draft["longPress"] = mapOf("macro" to steps)
+                } else {
+                    macroLongPressStepsData = steps
+                    draft["longPress"] = mapOf("macro" to steps)
+                }
             }
             else -> return
         }
@@ -1989,6 +2285,10 @@ class KeyEditorForm(
     }
 
     fun validatedDraft(showErrors: Boolean = true): MutableMap<String, Any?>? {
+        if (isTextEditingLayout && selectedType == "StickyModifierKey") {
+            if (showErrors) Toast.makeText(this, R.string.text_keyboard_layout_key_type_unavailable_message, Toast.LENGTH_LONG).show()
+            return null
+        }
         showValidationErrors = showErrors
         return validateAndSave(
             selectedType,
@@ -2123,7 +2423,7 @@ class KeyEditorForm(
         }
 
         val widthFields = listOf(alphabetWeightEdit, layoutSwitchWeightEdit, symbolWeightEdit,
-            macroWeightEdit, simpleWeightEdit, placeholderWeightEdit)
+            macroWeightEdit, simpleWeightEdit, placeholderWeightEdit, stickyModifierWeightEdit)
         val invalidWidth = widthFields.filterNotNull().firstOrNull {
             it.text.isNotBlank() && parseWeight(it.text.toString()) == null
         }
@@ -2276,6 +2576,23 @@ class KeyEditorForm(
                 }
             }
 
+            "StickyModifierKey" -> {
+                val modifier = stickyModifierSpinner?.selectedItem as? StickyModifier
+                    ?: StickyModifier.Ctrl
+                newKey["modifier"] = modifier.jsonName
+                newKey["label"] = stickyModifierLabelEdit?.text?.toString()
+                    ?.ifEmpty { modifier.defaultLabel }
+                    .orEmpty()
+                appendDirectionalSwipeLabels(newKey)
+                if (!disableWeightEditing) {
+                    parseWeight(stickyModifierWeightEdit?.text?.toString())?.let { newKey["weight"] = it }
+                }
+                applyDirectionalSwipeDraft(newKey, stickyModifierSwipeUpStepsData, stickyModifierSwipeDownStepsData)
+                if (stickyModifierLongPressStepsData.isNotEmpty()) {
+                    newKey["longPress"] = mapOf("macro" to stickyModifierLongPressStepsData)
+                }
+            }
+
             "MiniSpaceKey" -> {
                 if (!disableWeightEditing) {
                     parseWeight(simpleWeightEdit?.text?.toString())?.let { newKey["weight"] = it }
@@ -2300,6 +2617,9 @@ class KeyEditorForm(
         // 进入子表单，所以这里保留的一定是当前这一层自己的槽位，不需要按模式排除。
         keyData["iconSlot"]?.let { newKey["iconSlot"] = it }
         if (!composeOverrideEditorMode) {
+            listOf("column", "columnSpan", "rowSpan").forEach { field ->
+                keyData[field]?.let { newKey[field] = it }
+            }
             // Row height stays in row settings; the split boundary can also be edited on this key.
             keyData["rowHeightPercent"]?.let { newKey["rowHeightPercent"] = it }
             if (splitAfterCheckBox?.isChecked == true) newKey["splitAfter"] = true
@@ -2385,6 +2705,8 @@ class KeyEditorForm(
 
         /** Bundle keys for the unsaved draft (see onSaveInstanceState). */
         private const val STATE_DRAFT_KEY_DATA = "draft_key_data"
+        private const val STATE_PLACEHOLDER_CUSTOM_COLOR = "placeholder_custom_color"
+        private const val STATE_INDEPENDENT_COLOR = "independent_color"
         private const val STATE_PENDING_MACRO_EVENT = "pending_macro_event"
 
         /** Macro slots, used as the target token passed to (and echoed by) MacroEditorDialogFragment. */
@@ -2404,6 +2726,8 @@ class KeyEditorForm(
             bundle.getSerializable(key) as? T
         }
 
+        const val EXTRA_LAYOUT_NAME = "layout_name"
+        const val EXTRA_IS_TEXT_EDITING_LAYOUT = "is_text_editing_layout"
         const val EXTRA_KEY_DATA = "key_data"
         const val EXTRA_ROW_INDEX = "row_index"
         const val EXTRA_KEY_INDEX = "key_index"

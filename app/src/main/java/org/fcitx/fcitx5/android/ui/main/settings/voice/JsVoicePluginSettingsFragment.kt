@@ -28,6 +28,7 @@ import org.fcitx.fcitx5.android.input.voice.js.JsVoiceProviders
 import org.fcitx.fcitx5.android.input.voice.js.JsVoiceServices
 import org.fcitx.fcitx5.android.input.voice.js.JsVoiceSettingsStore
 import org.fcitx.fcitx5.android.ui.common.PaddingPreferenceFragment
+import org.fcitx.fcitx5.android.utils.Locales
 
 /**
  * 按插件声明渲染设置项。
@@ -106,7 +107,7 @@ class JsVoicePluginSettingsFragment : PaddingPreferenceFragment() {
                     // 目录要排除自己：一个插件不能把自己声明成可调用的服务方。
                     val catalog = if (fields.any { it.kind == JsVoiceField.KIND_SERVICE_SELECT }) {
                         JsVoiceServices.catalog(
-                            java.util.Locale.getDefault().toLanguageTag(),
+                            Locales.uiLanguageTag,
                             excludePluginId = pluginId,
                         )
                     } else emptyList()
@@ -297,10 +298,11 @@ class JsVoicePluginSettingsFragment : PaddingPreferenceFragment() {
                     true
                 }
             })
-            // Apps authorize each actual endpoint when it is first used.
-            if (!appSpec.hasVoice) return
+            // App requests approve actual endpoints on demand. A plugin may also provide
+            // text services, whose isolated runtime needs its own explicit static-host consent.
         }
         val spec = JsVoiceProviders.specOf(pluginId) ?: return
+        if (spec.hosts.isEmpty()) return
         val preference = Preference(requireContext()).apply {
             key = "js_voice_network_permission"
             isPersistent = false

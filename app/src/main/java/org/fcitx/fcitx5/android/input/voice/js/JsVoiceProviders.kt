@@ -5,9 +5,9 @@ import okhttp3.OkHttpClient
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.input.voice.VoiceInputProviderRegistry
+import org.fcitx.fcitx5.android.utils.Locales
 import org.fcitx.fcitx5.android.utils.appContext
 import java.io.File
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
@@ -106,7 +106,7 @@ internal object JsVoiceProviders {
         Spec(
             id = DOUBAO_ASR_ID,
             label = appContext.getString(R.string.js_voice_provider_doubao_asr),
-            version = "1.2.0",
+            version = "1.3.0",
             // 火山引擎语音识别只开这两个口子：bigmodel_async（流式）与 bigmodel_nostream（单次）。
             hosts = setOf("openspeech.bytedance.com"),
             sampleRate = 16000,
@@ -200,7 +200,7 @@ internal object JsVoiceProviders {
     }
 
     /** 读取插件声明的设置项；设置页与会话共用这一份声明。 */
-    suspend fun describe(pluginId: String, locale: String = Locale.getDefault().toLanguageTag()): List<JsVoiceField> {
+    suspend fun describe(pluginId: String, locale: String = Locales.uiLanguageTag): List<JsVoiceField> {
         val spec = specOf(pluginId) ?: return emptyList()
         return JsVoiceScript.describe(readScript(spec), locale)
     }
@@ -229,7 +229,7 @@ internal object JsVoiceProviders {
                 scriptSource = { readScript(spec) },
                 declaredHosts = spec.hosts,
                 declaredSampleRate = spec.sampleRate,
-                locale = Locale.getDefault().toLanguageTag(),
+                locale = Locales.uiLanguageTag,
                 http = http,
             )
             VoiceInputProviderRegistry.register(

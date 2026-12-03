@@ -15,6 +15,7 @@ import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.data.DataManager
 import org.fcitx.fcitx5.android.core.engine.RimeEngineStore
+import org.fcitx.fcitx5.android.core.engine.RimeEngineSelection
 import org.fcitx.fcitx5.android.data.WanxiangAdvancedFiles
 import org.fcitx.fcitx5.android.data.RimeProfileImportTransaction
 import org.fcitx.fcitx5.android.data.RimeProfileUpdateInstaller
@@ -98,12 +99,33 @@ class DirectRimeBackend(context: Context) : InputEngine {
     private val profileOperations by lazy {
         DirectRimeProfileOperations(config, { engineRepository }, ::stopNativeForRestart, ::restartNative)
     }
+    private val inputTypeOperations by lazy {
+        DirectRimeInputTypeOperations(object : DirectRimeInputTypeOperations.Owner {
+            override val started get() = this@DirectRimeBackend.started
+            override val maintenance get() = this@DirectRimeBackend.maintenance
+            override val evo get() = configuredEvoFamily
+            override val generation get() = inputSession
+            override val profile get() = config.current
+            override val user get() = config.user
+            override val engineIdentity get() = engineOperations.activeSelection.toString()
+            override fun requireAvailable() {
+                org.fcitx.fcitx5.android.daemon.FcitxDaemon.requireUserDataAvailable()
+                require(!directBootMode && started && !maintenance) { "引擎正在维护或不可用" }
+                require(engineRepository.state().active == engineOperations.activeSelection) { "输入引擎选择已改变" }
+            }
+            override fun requireProfile(profile: String, path: String) = config.requireUpdateTarget(profile, path)
+            override fun refresh() = refreshPresentation(forceCandidates = true)
+        })
+    }
     private val engineOperations = DirectRimeEngineOperations(
         this.context, directBootMode, config, { engineRepository }, { shared }, BuildConfig.VERSION_NAME,
         object : DirectRimeEngineOperations.Owner {
             override var started: Boolean
                 get() = this@DirectRimeBackend.started
                 set(value) { this@DirectRimeBackend.started = value }
+            override var configuredEvoFamily: Boolean
+                get() = this@DirectRimeBackend.configuredEvoFamily
+                set(value) { this@DirectRimeBackend.configuredEvoFamily = value }
             override fun clearSnapshot() { snapshot = null }
             override fun clearStartupError() { startupError = "" }
             override fun refreshSchemas() = this@DirectRimeBackend.refreshSchemas()
@@ -111,6 +133,8 @@ class DirectRimeBackend(context: Context) : InputEngine {
         },
     )
     @Volatile private var started = false
+    // Successful configuration of the selected native slot; maintenance stop/start retains that slot.
+    private var configuredEvoFamily = false
     @Volatile private var snapshot: Snapshot? = null
     private var program = ""
     private var activeUid = -1
@@ -258,7 +282,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         finalize = {
             statusHints.clear()
             try { if (started) Native.stop() }
-            finally { started = false; snapshot = null }
+            finally { started = false; configuredEvoFamily = false; snapshot = null }
         },
     )
 
@@ -285,6 +309,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         "core_us=${values[0] / 1000} read_commit_us=${values[1] / 1000} read_context_us=${values[2] / 1000} read_status_us=${values[3] / 1000} input_tabs_us=${values[4] / 1000} core_cpu_us=${if (values[5] < 0) -1 else values[5] / 1000} core_minflt=${values[6]} core_majflt=${values[7]} core_nvcsw=${values[8]} core_nivcsw=${values[9]} io_open_us=${values[10] / 1000} io_read_us=${values[11] / 1000} io_write_us=${values[12] / 1000} io_sync_us=${values[13] / 1000} io_stat_us=${values[14] / 1000} io_calls=${values[15]} input_priority=${interactivePriority.lastPriority}"
     private fun refreshSchemas() {
         schemas = Native.schemaEntries().toList().chunked(2).map { it[0] to it[1] }
+        inputTypeOperations.restorePreferences(schemas.map { it.first })
     }
     /**
      * Password fields are a direct-input editor unless the user explicitly allows the input
@@ -300,10 +325,23 @@ class DirectRimeBackend(context: Context) : InputEngine {
     private fun forwardsKeysDirectly(): Boolean = directBootMode ||
         flags.flags and CapabilityFlag.Disable.flag != 0UL || passwordBlocksIme()
 
+    /**
+     * A workspace with no schema at all never gets a Rime session, so Rime cannot answer a
+     * single key. The package ships no schema and the first-run instructions promise that
+     * skipping the import step still types English (see README), so forward keys to the editor
+     * instead of binding a session that can only refuse them. Chinese, candidates and the
+     * candidate menu stay unavailable, which is what "English only" means here.
+     */
+    private fun schemaAbsent(): Boolean = started && schemas.isEmpty()
+
+    /** Whether this binding hands keys to the editor instead of feeding them to Rime. */
+    private fun bypassesRime(): Boolean = forwardsKeysDirectly() || schemaAbsent()
+
     private fun bindingUsable(value: Snapshot): Boolean = value.ready ||
-        // No Chinese schema is expected before first unlock. Direct input still needs the
-        // same generation/ticket/maintenance fences, but does not need a native session.
-        (value.gate == 2 && forwardsKeysDirectly())
+        // No Chinese schema is expected before first unlock, and a workspace with no schema
+        // never creates a session at all. Direct input still needs the same generation/ticket/
+        // maintenance fences, but does not need a native session.
+        (value.gate == 2 && bypassesRime())
 
     private fun hasUsableBinding(generation: Long): Boolean =
         snapshot?.let { it.generation == generation && bindingUsable(it) } == true
@@ -339,7 +377,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
             val after = Native.sessionStats()
             // A few clocks/counters per binding remain enabled in ordinary builds. Per-key
             // CPU/fault/I/O instrumentation is still restricted to INPUT_DIAGNOSTICS builds.
-            "ready=${result.ready} usable=$usable direct=${forwardsKeysDirectly()} no_learning=$noLearning" +
+            "ready=${result.ready} usable=$usable direct=${forwardsKeysDirectly()} no_schema=${schemaAbsent()} no_learning=$noLearning" +
                 " created=${after[0] - before[0]} reused=${after[1] - before[1]}" +
                 " native_begin_us=${(beginDone - beginAt) / 1000}" +
                 " publish_us=${(publishDone - publishAt) / 1000}" +
@@ -402,6 +440,8 @@ class DirectRimeBackend(context: Context) : InputEngine {
         if (value.generation != inputSession || value.gate == 3) return
         val previous = snapshot
         snapshot = value
+        // Deliberately not bypassesRime(): an editor with no schema types through the editor but
+        // still needs the panel to explain why Chinese and candidates are missing.
         val directInput = forwardsKeysDirectly()
         // Keep the new revision for subsequent selection, but avoid repacking unchanged UI arrays.
         // A handled release can invalidate lazy candidate tails even if the visible page is equal.
@@ -461,6 +501,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         DirectRimeStatusMenu.Labels(
             context.getString(R.string.direct_rime_ascii_mode),
             context.getString(R.string.direct_rime_chinese_mode),
+            context.getString(R.string.direct_rime_ime_name),
         ),
     )
 
@@ -468,7 +509,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         onOwner { statusHints.presented(hintId, frameUptimeMillis) }
     }
     private fun entry(value: Snapshot?): InputMethodEntry {
-        val ascii = value?.ascii == true || forwardsKeysDirectly()
+        val ascii = value?.ascii == true || bypassesRime()
         return inputMethodEntryCache.get(ascii, value?.schema.orEmpty(), value?.schemaName.orEmpty(),
             context.getString(R.string.direct_rime_ime_name))
     }
@@ -491,7 +532,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         onOwner {
             if (expected != inputSession || maintenance || !started) return@onOwner
             val ownerAt = if (BuildConfig.INPUT_DIAGNOSTICS) SystemClock.elapsedRealtimeNanos() else 0L
-            val bypass = forwardsKeysDirectly()
+            val bypass = bypassesRime()
             if (!up) statusHints.clear()
             val previous = snapshot
             val collectStatistics = !bypass && shouldCollectStatistics(statisticsSource, previous)
@@ -594,8 +635,13 @@ class DirectRimeBackend(context: Context) : InputEngine {
         }.toTypedArray()
     }
     override suspend fun getCandidateActions(idx: Int): Array<CandidateAction> {
-        val sequence = if (idx < 0) emptyList<CandidateAction>() else DirectRimeCandidateSequence.actions(onOwner { sequenceKeys() })
-        return (listOf(DirectRimeCandidateSequence.forgetAction) + sequence).toTypedArray()
+        val sequence = if (idx < 0) emptyList<CandidateAction>() else onOwner {
+            DirectRimeCandidateSequence.actions(sequenceKeys(), configuredEvoFamily)
+        }
+        // EVO auto_delete already deletes this selected candidate's automatic learning.
+        val forget = if (sequence.any { it.id == DirectRimeCandidateSequence.Operation.AutoDelete.id })
+            emptyList() else listOf(DirectRimeCandidateSequence.forgetAction)
+        return (forget + sequence).toTypedArray()
     }
     override suspend fun triggerCandidateAction(idx: Int, actionIdx: Int) { candidateAction(idx, actionIdx, false, null) }
     override suspend fun triggerGlobalCandidateAction(idx: Int, actionIdx: Int) { candidateAction(idx, actionIdx, true, null) }
@@ -616,16 +662,18 @@ class DirectRimeBackend(context: Context) : InputEngine {
         if (DirectRimeCandidateSequence.operation(actionIdx) == null) return false
         // The schema's key is read on the owner after admission, so a stale target never reaches JNI.
         return performAction(if (global) 15 else 14, idx, expected, value = {
-            DirectRimeCandidateSequence.keyArgument(sequenceKeys(), actionIdx)
+            DirectRimeCandidateSequence.keyArgument(sequenceKeys(), actionIdx, configuredEvoFamily)
         })?.ready == true
     }
 
-    /** Owner thread only. Empty unless the bound Wanxiang schema loads a manual ordering processor. */
+    /** Owner only. Native validates Wanxiang Lua or the configured EVO editor's declared bindings. */
     private fun sequenceKeys(): Array<String> {
         val value = snapshot
         if (!started || maintenance || value?.ready != true || value.generation != inputSession ||
-            !DirectRimeCandidateSequence.isWanxiangSchema(value.schema)) return emptyArray()
-        return try { Native.sequenceKeys() } catch (e: Exception) {
+            (!configuredEvoFamily && !DirectRimeCandidateSequence.isWanxiangSchema(value.schema))) return emptyArray()
+        return try {
+            DirectRimeCandidateSequence.resolveKeys(Native.sequenceKeys(configuredEvoFamily), configuredEvoFamily)
+        } catch (e: Exception) {
             Timber.w(e, "Cannot read manual candidate ordering keys")
             emptyArray()
         }
@@ -721,6 +769,17 @@ class DirectRimeBackend(context: Context) : InputEngine {
         act(8, if (enabled) 1 else 0, name)?.ready == true
     }
 
+    override val supportsSingleFirst: Boolean
+        get() = snapshot?.ready == true &&
+            engineOperations.activeSelection == RimeEngineSelection.Builtin
+
+    override suspend fun setSingleFirstIfCurrent(enabled: Boolean, expectedSession: Long): CandidateActionContext? = onOwner {
+        if (inputSession != expectedSession || !supportsSingleFirst ||
+            (enabled && snapshot?.preedit.isNullOrEmpty())) return@onOwner null
+        if (act(8, if (enabled) 1 else 0, "_single_first")?.ready != true) return@onOwner null
+        candidateActionContext.takeIf { it.inputSession == expectedSession }
+    }
+
     private suspend fun maintain(refreshAfterOperation: Boolean = true, operation: () -> Unit) =
         maintenanceCoordinator.run(refreshAfterOperation, operation)
     private suspend fun redeploy() = maintain {
@@ -759,6 +818,18 @@ class DirectRimeBackend(context: Context) : InputEngine {
         // When running, sync destroys native sessions and needs the maintenance gate.
         if (onOwner { started }) synchronize()
     }
+    override suspend fun userDataSyncDirectory(): String? = onOwner {
+        if (started && !directBootMode) Native.syncDir() else null
+    }
+    override suspend fun synchronizeUserDataAndGetDirectory(): String {
+        var syncDirectory: String? = null
+        maintain {
+            check(started && !directBootMode) { "Rime engine is unavailable" }
+            check(Native.sync()) { "用户词典同步失败" }
+            syncDirectory = Native.syncDir()
+        }
+        return checkNotNull(syncDirectory)
+    }
     override suspend fun saveNonRimeState() {}
     override suspend fun reloadConfig() = maintain {
         config.load()
@@ -776,9 +847,13 @@ class DirectRimeBackend(context: Context) : InputEngine {
     override suspend fun setAddonConfig(addon: String, config: RawConfig) = setImConfig(addon, config)
     override suspend fun getImConfig(key: String) = onOwner { config.describe() }
     override suspend fun setImConfig(key: String, config: RawConfig) { onOwner { this.config.setOptions(config); refreshPresentation() } }
-    override suspend fun addons() = arrayOf(AddonInfo("rime", "Rime", "librime 直连引擎", AddonCategory.InputMethod, true, true, true, false))
+    override suspend fun addons() = arrayOf(
+        AddonInfo("rime", context.getString(R.string.direct_rime_ime_name),
+            context.getString(R.string.rime_settings), AddonCategory.InputMethod, true, true, true, false)
+    )
     override suspend fun setAddonState(name: Array<String>, state: BooleanArray) { require(state.all { it }) { "Rime 引擎不可关闭" } }
     override suspend fun getAddonSubConfig(addon: String, path: String): RawConfig {
+        if (path.startsWith("input-types/")) return onOwner { inputTypeOperations.read(path.removePrefix("input-types/")) }
         if (path.startsWith("wanxiang-settings/")) {
             val file = path.removePrefix("wanxiang-settings/")
             return onOwner {
@@ -800,6 +875,10 @@ class DirectRimeBackend(context: Context) : InputEngine {
     }
     override suspend fun setAddonSubConfig(addon: String, path: String, config: RawConfig) {
         when(path) {
+            "input-type" -> {
+                val request = currentCoroutineContext()
+                onOwner { inputTypeOperations.select(config) { request.ensureActive() } }
+            }
             "engine-variant-switch" -> switchEngineVariant()
             "wanxiang-settings-repair" -> withContext(NonCancellable) { maintain {
                 org.fcitx.fcitx5.android.daemon.FcitxDaemon.requireUserDataAvailable()

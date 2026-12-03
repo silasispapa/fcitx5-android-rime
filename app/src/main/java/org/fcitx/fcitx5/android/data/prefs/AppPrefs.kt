@@ -39,7 +39,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val firstRun = bool("first_run", true)
         val lastSymbolLayout = string("last_symbol_layout", PickerWindow.Key.Symbol.name)
         val lastPickerType = string("last_picker_type", PickerWindow.Key.Emoji.name)
-        val clipboardCategoryBarCollapsed = bool("clipboard_category_bar_collapsed", false)
         val verboseLog = bool("verbose_log", false)
         // librime reads its min_log_level once per process; see DirectRimeEngineLog.
         val rimeEngineLog = bool("rime_engine_log", false)
@@ -254,11 +253,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         )
         val spaceSwipeMoveCursor =
             switch(R.string.space_swipe_move_cursor, "space_swipe_move_cursor", true)
-        val spaceSwipeVerticalCursor = switch(
-            R.string.space_swipe_vertical_cursor,
-            "space_swipe_vertical_cursor",
-            true
-        ) { spaceSwipeMoveCursor.getValue() }
         val showLangSwitchKey =
             switch(R.string.show_lang_switch_key, "show_lang_switch_key", true)
         val textKeyboardLayoutProfile = ManagedPreference.PString(
@@ -380,9 +374,35 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             true  // Default enabled; may be adjusted based on device type on first install
         )
 
-        // Internal split keyboard settings (no UI, managed via calibration activity)
-        val splitKeyboardThreshold = ManagedPreference.PInt(sharedPreferences, "split_keyboard_threshold", 470).apply { register() }
-        val splitKeyboardGapPercent = ManagedPreference.PInt(sharedPreferences, "split_keyboard_gap_percent", 20).apply { register() }
+        // The shared values seed both orientations for older preferences and on first install.
+        val splitKeyboardThreshold = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_threshold", SplitKeyboardStateManager.DEFAULT_THRESHOLD
+        ).apply { register() }
+        val splitKeyboardGapPercent = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_gap_percent", SplitKeyboardStateManager.DEFAULT_GAP
+        ).apply { register() }
+
+        // Zero inherits the shared value until this orientation is calibrated.
+        val splitKeyboardThresholdPortrait = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_threshold_portrait", 0
+        ).apply { register() }
+        val splitKeyboardThresholdLandscape = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_threshold_landscape", 0
+        ).apply { register() }
+        val splitKeyboardGapPercentPortrait = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_gap_percent_portrait", 0
+        ).apply { register() }
+        val splitKeyboardGapPercentLandscape = ManagedPreference.PInt(
+            sharedPreferences, "split_keyboard_gap_percent_landscape", 0
+        ).apply { register() }
+        val splitKeyboardCalibrationPrefs = listOf(
+            splitKeyboardThreshold,
+            splitKeyboardGapPercent,
+            splitKeyboardThresholdPortrait,
+            splitKeyboardThresholdLandscape,
+            splitKeyboardGapPercentPortrait,
+            splitKeyboardGapPercentLandscape
+        )
 
         // When enabled, use landscape layout parameters (height/padding/etc.) while split keyboard is active
         val splitKeyboardUseLandscapeLayout = switch(
@@ -510,6 +530,12 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             10,
             enableUiOn = foxyEnabled
         )
+
+        val layoutOverride = ManagedPreference.PString(
+            sharedPreferences,
+            "text_editing_layout_override",
+            ""
+        ).apply { register() }
 
         val cursorPromptMove = ManagedPreference.PString(
             sharedPreferences,
@@ -699,16 +725,11 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val clipboardReturnAfterPaste = switch(
             R.string.clipboard_return_after_paste, "clipboard_return_after_paste", false
         ) { clipboardListening.getValue() }
+        val clipboardHideFavoritesInAll = switch(
+            R.string.clipboard_hide_favorites_in_all, "clipboard_hide_favorites_in_all", false
+        )
         val clipboardMaskSensitive = switch(
             R.string.clipboard_mask_sensitive, "clipboard_mask_sensitive", true
-        ) { clipboardListening.getValue() }
-        val clipboardExtractUrl = switch(
-            R.string.clipboard_extract_url, "clipboard_extract_url", false,
-            R.string.clipboard_extract_summary
-        ) { clipboardListening.getValue() }
-        val clipboardExtractEmail = switch(
-            R.string.clipboard_extract_email, "clipboard_extract_email", false,
-            R.string.clipboard_extract_summary
         ) { clipboardListening.getValue() }
     }
 
@@ -728,8 +749,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         /**
          * 符号 / 表情 / 颜文字面板的呈现风格，见 [SymbolPanelStyle]。
          *
-         * 默认 [SymbolPanelStyle.Sidebar]（左侧分组栏）：沿用既有外观，老用户升级后
-         * 第一眼不变；想换 Gboard 式底栏的用户自己到「便捷功能 → 表情和符号」切。
+         * 默认 [SymbolPanelStyle.Sidebar]（左侧分组栏），可在「便捷功能 → 表情和符号」切换。
          */
         val symbolPanelStyle = enumList(
             R.string.symbol_panel_style,

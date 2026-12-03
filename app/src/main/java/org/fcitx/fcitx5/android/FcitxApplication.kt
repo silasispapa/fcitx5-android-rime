@@ -49,11 +49,13 @@ class FcitxApplication : Application(), androidx.work.Configuration.Provider {
     private var restoreProcess = false
     private var engineProbeProcess = false
     override fun attachBaseContext(base: Context) {
-        super.attachBaseContext(base)
         // The imported-engine probe is a disposable isolated-UID process. It only loads the
         // packaged JNI bridge and copies the explicitly passed read-only descriptor into its own
         // sealed memfd; normal preferences, recovery and data initialization must not run there.
         engineProbeProcess = RimeEngineProbeService.isProbeProcess(base)
+        // 固定 Application 的资源语言，保留恢复流程和 Direct Boot 使用的存储上下文。
+        super.attachBaseContext(base)
+        Locales.pinSimplifiedChinese(resources)
         if (engineProbeProcess) return
         restoreProcess = org.fcitx.fcitx5.android.data.UserDataRestoreRuntime.isRestoreProcess(base)
         if (!restoreProcess) try {
@@ -240,10 +242,13 @@ class FcitxApplication : Application(), androidx.work.Configuration.Provider {
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
+        // 框架可在回调前更新 Resources，两者此时都可能已经是系统语言。
+        val uiConfig = Locales.uiConfiguration(newConfig)
+        Locales.pinSimplifiedChinese(resources)
+        super.onConfigurationChanged(uiConfig)
         if (restoreProcess || engineProbeProcess) return
-        ThemeManager.onSystemPlatteChange(newConfig)
-        Locales.onLocaleChange(newConfig)
+        ThemeManager.onSystemPlatteChange(uiConfig)
+        Locales.onLocaleChange(uiConfig)
     }
 
     companion object {
@@ -262,7 +267,7 @@ class FcitxApplication : Application(), androidx.work.Configuration.Provider {
          * This permission is requested by com.android.shell, makes it possible to restart
          * fcitx instance from `adb shell am` command:
          * ```sh
-         * adb shell am broadcast -a org.fcitx.fcitx5.android.action.RESTART_FCITX_INSTANCE
+         * adb shell am broadcast -a io.github.sandyyur.zhongzhougoose.action.RESTART_FCITX_INSTANCE
          * ```
          * https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-7.0.0_r1/packages/Shell/AndroidManifest.xml#67
          *

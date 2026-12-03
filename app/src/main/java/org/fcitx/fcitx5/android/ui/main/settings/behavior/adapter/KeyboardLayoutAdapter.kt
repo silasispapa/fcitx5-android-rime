@@ -19,6 +19,7 @@ import org.fcitx.fcitx5.android.ui.main.settings.behavior.editor.EditorKeyPositi
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.editor.LayoutKeyOperations
 import com.google.android.material.button.MaterialButton
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.input.keyboard.StickyModifier
 import org.fcitx.fcitx5.android.ui.main.settings.behavior.DraggableFlowLayout
 import splitties.dimensions.dp
 import org.fcitx.fcitx5.android.utils.settingsColor
@@ -81,6 +82,8 @@ class KeyboardLayoutAdapter(
 
         /** Called when the add row button is clicked */
         fun onEditRowClick(rowIndex: Int)
+
+        fun onRowMenuClick(rowIndex: Int, anchor: View) = onEditRowClick(rowIndex)
 
         fun onMoveRowUpClick(rowIndex: Int)
 
@@ -189,7 +192,7 @@ class KeyboardLayoutAdapter(
         val addKeyButton = EditorUi.icon(context, R.drawable.ic_baseline_plus_24, R.string.text_keyboard_layout_add_key) { }
         val moveUpButton = EditorUi.icon(context, R.drawable.ic_baseline_arrow_upward_24, R.string.text_keyboard_layout_move_row_up) { }
         val moveDownButton = EditorUi.icon(context, R.drawable.ic_baseline_arrow_downward_24, R.string.text_keyboard_layout_move_row_down) { }
-        val editRowButton = EditorUi.icon(context, R.drawable.ic_baseline_more_horiz_24, R.string.layout_editor_row_settings) { }
+        val editRowButton = EditorUi.icon(context, R.drawable.ic_baseline_more_horiz_24, R.string.layout_editor_row_menu) { }
         header.addView(dragHandle)
         header.addView(rowLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         header.addView(moveUpButton)
@@ -249,10 +252,13 @@ class KeyboardLayoutAdapter(
      * Called only once during creation, uses bindingAdapterPosition to get current position dynamically.
      */
     private fun setupRowViewHolder(holder: RowViewHolder) {
-        holder.editButton.setOnClickListener {
-            holder.bindingAdapterPosition.takeIf { it in rows.indices }?.let(listener::onEditRowClick)
+        holder.editButton.setOnClickListener { anchor ->
+            holder.bindingAdapterPosition.takeIf { it in rows.indices }?.let { listener.onRowMenuClick(it, anchor) }
         }
         holder.dragHandle.setOnClickListener {
+            holder.bindingAdapterPosition.takeIf { it in rows.indices }?.let(listener::onEditRowClick)
+        }
+        holder.rowLabel.setOnClickListener {
             holder.bindingAdapterPosition.takeIf { it in rows.indices }?.let(listener::onEditRowClick)
         }
         holder.addKeyButton.setOnClickListener {
@@ -303,6 +309,7 @@ class KeyboardLayoutAdapter(
     }
 
     private fun bindRowActions(holder: RowViewHolder, position: Int) {
+        holder.editButton.contentDescription = "${holder.rowLabel.text} · ${context.getString(R.string.layout_editor_row_menu)}"
         holder.moveUpButton.visibility = if (position > 0) View.VISIBLE else View.GONE
         holder.moveDownButton.visibility = if (position < rows.lastIndex) View.VISIBLE else View.GONE
     }
@@ -641,7 +648,8 @@ class KeyboardLayoutAdapter(
             targetFlow.getLocationOnScreen(flowLoc)
             val localX = rawX - flowLoc[0]
             val localY = rawY - flowLoc[1]
-            val keyChildCount = (targetFlow.childCount - 2).coerceAtLeast(0) // exclude "+" and move-up
+            // Row actions live in the header; this flow contains only keys and the optional preview.
+            val keyChildCount = targetFlow.childCount
             if (keyChildCount > 0) {
                 val hasPreviewPlaceholder =
                     previewState.targetRow == targetRowIndex &&
@@ -741,6 +749,11 @@ class KeyboardLayoutAdapter(
                 val alt = key["alt"] as? String
                 val text = listOfNotNull(main, alt).firstOrNull { !it.isNullOrEmpty() }
                 text ?: context.getString(R.string.text_keyboard_layout_key_label_placeholder)
+            }
+            "StickyModifierKey" -> {
+                (key["label"] as? String)?.takeIf { it.isNotEmpty() }
+                    ?: StickyModifier.fromJson(key["modifier"] as? String)?.defaultLabel
+                    ?: type
             }
             "MacroKey" -> {
                 // 与运行时渲染一致：显式设置的 displayText 优先，未设置时回落到 label。

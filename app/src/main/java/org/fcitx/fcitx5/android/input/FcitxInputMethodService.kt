@@ -54,6 +54,8 @@ import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -66,6 +68,7 @@ import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.CapabilityFlag
+import org.fcitx.fcitx5.android.core.CandidateActionContext
 import org.fcitx.fcitx5.android.core.FcitxAPI
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.core.FcitxKeyMapping
@@ -100,11 +103,13 @@ import org.fcitx.fcitx5.android.input.voice.js.JsAppDialog
 import org.fcitx.fcitx5.android.input.voice.js.JsAppInputConnection
 import org.fcitx.fcitx5.android.input.cursor.CursorTracker
 import org.fcitx.fcitx5.android.input.keyboard.SpaceLongPressBehavior
+import org.fcitx.fcitx5.android.input.keyboard.StickyModifierController
 import org.fcitx.fcitx5.android.input.keyboard.TextKeyboard
 import org.fcitx.fcitx5.android.input.voice.VoiceInputProviderManager
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
 import org.fcitx.fcitx5.android.utils.ClipboardSharedContent
 import org.fcitx.fcitx5.android.utils.ClipboardUriStore
+import org.fcitx.fcitx5.android.utils.Locales
 import org.fcitx.fcitx5.android.utils.LogTag
 import org.fcitx.fcitx5.android.utils.Logx
 import org.fcitx.fcitx5.android.utils.alpha
@@ -190,10 +195,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     internal val macroInput = org.fcitx.fcitx5.android.input.keyboard.MacroInputController {
         Timber.w(it, "Failed to release a macro key")
     }
+    internal val stickyModifiers = StickyModifierController()
 
     private fun endEditorWork() {
         statisticsStore?.endSession()
         jsAppDismiss?.invoke()
+        stickyModifiers.cancelAll()
         macroInput.cancelAll()
         if (VoiceInputProviderManager.isActive()) VoiceInputProviderManager.stop(this)
     }
@@ -574,7 +581,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun postFcitxJob(block: suspend FcitxAPI.() -> Unit): Job = postFcitxJob("operation", block = block)
 
     /** Capture at the time of the key, before either the service or native owner queues it. */
-    private fun postFcitxKeyJob(category: String, block: suspend FcitxAPI.() -> Unit): Job {
+    private fun postFcitxKeyJob(category: String, block: suspend FcitxAPI.() -> Unit): Job =
+        postFcitxKeyJobWithTicket(category) { block() }
+
+    private fun postFcitxKeyJobWithTicket(
+        category: String,
+        block: suspend FcitxAPI.(org.fcitx.fcitx5.android.core.InputKeyGate.Ticket) -> Unit
+    ): Job {
         // Showing an inherited keyboard window on a TYPE_NULL/non-editor focus
         // is not typing demand. Promote only a real key, before its ticket is
         // captured, and bind ahead of it in this same ordered service queue.
@@ -585,10 +598,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val statisticsSource = captureStatisticsSource(ticket.generation)
         return postFcitxJob(category, fcitx.interactiveDispatcher) {
             if (FcitxDaemon.canDeliverInputKey(ticket)) {
-                if (statisticsSource == null) block()
+                if (statisticsSource == null) block(ticket)
                 else {
                     val api = this
-                    withContext(statisticsSource) { block(api) }
+                    withContext(statisticsSource) { block(api, ticket) }
                 }
             }
         }.also { job -> job.invokeOnCompletion { FcitxDaemon.releaseInputKey(ticket) } }
@@ -713,9 +726,43 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun postCandidateSelection(target: org.fcitx.fcitx5.android.core.CandidateSelectionTarget): Job =
         postCandidateSelection { selectCandidateIfCurrent(target.index, target.global, target.context) }
 
+    /** A character pick belongs to the editor and key ticket captured before queueing it. */
+    fun commitCandidateCharacter(character: String): Job {
+        val token = editorSession.capture() ?: return Job().apply { complete() }
+        val connection = currentInputConnection ?: return Job().apply { complete() }
+        return postFcitxKeyJobWithTicket("candidate-character") { ticket ->
+            val current = withContext(Dispatchers.Main.immediate) {
+                token.isCurrent() && currentInputConnection === connection &&
+                    FcitxDaemon.canDeliverInputKey(ticket)
+            }
+            if (!current || !FcitxDaemon.canDeliverInputKey(ticket)) return@postFcitxKeyJobWithTicket
+            reset()
+            withContext(Dispatchers.Main.immediate) {
+                if (token.isCurrent() && currentInputConnection === connection &&
+                    FcitxDaemon.canDeliverInputKey(ticket)) {
+                    commitText(character)
+                }
+            }
+        }
+    }
+
     /** Same editor-gated service queue as keys and candidates, retaining the displayed tab target. */
     fun postCandidateTabAction(target: org.fcitx.fcitx5.android.core.CandidateTabActionTarget): Job =
         postFcitxKeyJob("tab") { triggerCandidateListTabActionIfCurrent(target) }
+
+    /** Keep option changes and cleanup ordered with the keys and selections of this editor. */
+    fun postSingleFirst(enabled: Boolean, expectedSession: Long): Deferred<CandidateActionContext?> {
+        val result = CompletableDeferred<CandidateActionContext?>()
+        if (expectedSession != FcitxDaemon.currentInputSession) {
+            result.complete(null)
+            return result
+        }
+        val job = postFcitxKeyJob("single-first") {
+            result.complete(setSingleFirstIfCurrent(enabled, expectedSession))
+        }
+        job.invokeOnCompletion { result.complete(null) }
+        return result
+    }
 
     private suspend fun FcitxAPI.applyCandidatePagingModeIfNeeded(mode: Int) {
         if (appliedCandidatePagingMode == mode) return
@@ -788,15 +835,19 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             }
         }
         val editorInfo = currentInputEditorInfo ?: return
+        bindEditorToFcitx(editorInfo, FcitxDaemon.currentInputSession)
+    }
+
+    private fun bindEditorToFcitx(editorInfo: EditorInfo, engineGeneration: Long) {
         // Readiness/restart must not turn a visible TYPE_NULL window into a
         // session. The backend retains actual key demand for this generation.
         val shouldFocus = !editorInfo.isTypeNull()
         val flags = capabilityFlags
-        val engineGeneration = FcitxDaemon.currentInputSession
         val program = editorInfo.packageName.orEmpty()
         FcitxDaemon.prepareInputSession(engineGeneration, program, flags, shouldFocus)
         val inputSessionGeneration = this.inputSessionGeneration
         postFcitxSessionJob(inputSessionGeneration) {
+            if (!FcitxDaemon.isCurrentInputSession(engineGeneration)) return@postFcitxSessionJob
             startInputSession(engineGeneration, program)
             setCapFlags(flags)
             if (shouldFocus) focus(true)
@@ -811,6 +862,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     override fun onCreate() {
         val startedAt = SystemClock.elapsedRealtime()
         Logx.i(LogTag.ColdStart, "service.onCreate begin")
+        Locales.pinSimplifiedChinese(resources)
         fcitx = FcitxDaemon.connect(javaClass.name)
         startFcitxJobQueue()
         lifecycleScope.launch {
@@ -855,7 +907,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         super.onCreate()
         decorView = window.window!!.decorView
         contentView = decorView.findViewById(android.R.id.content)
-        lastKnownConfig = resources.configuration
+        lastKnownConfig = Locales.uiConfiguration(resources.configuration)
         Logx.i(LogTag.ColdStart, "service.onCreate duration=${SystemClock.elapsedRealtime() - startedAt}ms")
     }
 
@@ -1123,27 +1175,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                // 水平移动光标不走 DPAD 键事件：文本边界处的 DPAD_LEFT/RIGHT 会被部分编辑框
-                // （微信/QQ 聊天输入框等）交给焦点导航，把焦点移出输入框（表现为光标跑到
-                // app 内其他控件上）。改用 setSelection：它不会触发焦点导航，越界目标也会被
-                // BaseInputConnection 安全忽略（光标停在边界不动）。
-                val (start, end) = selection.latest
-                if (start < 0 || end < 0) {
-                    // 编辑器尚未上报光标位置，无法计算目标，退回键事件
-                    sendDownUpKeyEvents(keyCode)
-                    return
-                }
-                // 有选区时折叠到选区边界，无选区时移动一格
-                val offset = if (start == end) 1 else 0
-                val target =
-                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) start - offset else end + offset
-                if (target >= 0) {
-                    // predict 让同一次手势内的连续按键立即读到最新预测位置，
-                    // 否则 onUpdateSelection 回报前会重复计算同一目标导致丢步
-                    selection.predict(target)
-                    ic.setSelection(target, target)
-                }
-                // target < 0：光标已在文本最前端，保持不动
+                // Bounded editor text determines Unicode width and document boundaries.
+                // Never fall back to DPAD here: it can move focus out of the editor.
+                org.fcitx.fcitx5.android.input.cursor.HorizontalCursorMover.move(
+                    ic, selection, keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                )
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
                 // 偏移 0 一定在第一行：此时 DPAD_UP 会被编辑框交给焦点导航导致失焦，直接跳过。
@@ -1388,7 +1424,15 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
 
     private lateinit var lastKnownConfig: Configuration
 
+    override fun onInitializeInterface() {
+        super.onInitializeInterface()
+        // 绑定输入法窗口 token 后，框架会为该窗口重新应用资源配置。
+        Locales.pinSimplifiedChinese(resources)
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
+        val uiConfig = Locales.uiConfiguration(newConfig)
+        Locales.pinSimplifiedChinese(resources)
         /**
          * skip keyboard|keyboardHidden changes, because we have [inputDeviceManager]
          * skip uiMode (system light/dark mode) changes, because we have [onThemeChangeListener]
@@ -1400,13 +1444,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         val f = ActivityInfo.CONFIG_KEYBOARD or
                 ActivityInfo.CONFIG_KEYBOARD_HIDDEN or
                 ActivityInfo.CONFIG_UI_MODE
-        val diff = lastKnownConfig.diff(newConfig)
+        val diff = lastKnownConfig.diff(uiConfig)
         Timber.d("onConfigurationChanged diff=$diff")
         val hasMeaningfulDiff = diff and f != diff
         if (hasMeaningfulDiff) {
             postFcitxJob { reset() }
         } else {
-            Timber.d("onConfigurationChanged: skip reset for keyboard/uiMode-only diff=$diff")
+            Timber.d("onConfigurationChanged: skip reset for diff=$diff")
         }
         /**
          * perform `super.onConfigurationChanged` only when `newConfig` diff fall outside "skipped" flags
@@ -1414,9 +1458,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
          * https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-15.0.0_r36/core/java/android/inputmethodservice/InputMethodService.java#1876
          */
         if (hasMeaningfulDiff) {
-            super.onConfigurationChanged(newConfig)
+            super.onConfigurationChanged(uiConfig)
         }
-        lastKnownConfig = newConfig
+        lastKnownConfig = uiConfig
     }
 
     override fun onWindowShown() {
@@ -1975,6 +2019,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun stopClipboardSearch() { ClipboardSearchController.stop() }
 
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+        inputView?.onEditorInputSessionStarting()
         statisticsStore?.endSession()
         jsAppDismiss?.invoke()
         anchorPosition.fill(0f)
@@ -2370,6 +2415,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         statisticsStore?.endSession()
         Timber.d("onFinishInputView: finishingInput=$finishingInput")
+        stickyModifiers.cancelAll()
         macroInput.cancelAll()
         onBackspaceGuardSessionChanged()
         MainService.stopSyncService(this)
@@ -2459,12 +2505,19 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     override fun getCurrentInputConnection(): android.view.inputmethod.InputConnection? =
         jsAppInputConnection ?: super.getCurrentInputConnection()
 
-    internal fun resetJsAppEditorState() {
+    internal fun resetJsAppEditorState(rebindInputSession: Boolean = false) {
         resetComposingState()
         val extracted = applicationInputConnection?.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
         if (extracted != null) selection.resetTo(extracted.startOffset + extracted.selectionStart,
             extracted.startOffset + extracted.selectionEnd)
-        postFcitxSessionJob(inputSessionGeneration) { reset() }
+        val editor = if (rebindInputSession) currentInputEditorInfo else null
+        if (editor == null) {
+            postFcitxSessionJob(inputSessionGeneration) { reset() }
+        } else {
+            // Gate queued keys and undelivered native events when the search target changes.
+            cachedKeyEvents.evictAll()
+            bindEditorToFcitx(editor, FcitxDaemon.invalidateInputSession())
+        }
     }
 
     private var showingDialog: Dialog? = null

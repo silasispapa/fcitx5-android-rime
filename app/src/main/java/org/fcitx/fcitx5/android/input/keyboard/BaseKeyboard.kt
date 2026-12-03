@@ -61,6 +61,7 @@ import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.prefs.SplitKeyboardStateManager
 import org.fcitx.fcitx5.android.data.theme.Theme
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
+import org.fcitx.fcitx5.android.data.theme.ThemePrefs.KeyRippleMode
 import org.fcitx.fcitx5.android.input.keyboard.AuxBarPosition
 import org.fcitx.fcitx5.android.input.AutoScaleTextView
 import org.fcitx.fcitx5.android.input.font.FontProviders
@@ -69,7 +70,6 @@ import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView.OnGestureListen
 import org.fcitx.fcitx5.android.input.keyboard.CustomGestureView.SwipeAxis
 import org.fcitx.fcitx5.android.input.popup.PopupAction
 import org.fcitx.fcitx5.android.input.popup.PopupActionListener
-import org.fcitx.fcitx5.android.utils.DeviceInfoCollector
 import org.fcitx.fcitx5.android.utils.LogTag
 import org.fcitx.fcitx5.android.utils.Logx
 import org.fcitx.fcitx5.android.utils.pressHighlightDrawable
@@ -110,6 +110,17 @@ abstract class BaseKeyboard(
     private val auxBarKeysProvider: () -> List<KeyDef> = { emptyList() }
 ) : ConstraintLayout(context) {
     private val previewMacroInput = MacroInputController { Timber.w(it, "Macro key cleanup failed") }
+    private var observedStickyModifierController: StickyModifierController? = null
+    private val stickyModifierChangeListener: () -> Unit = { refreshStickyModifierAppearance() }
+    /**
+     * 当前绑定为粘滞键的视图。
+     *
+     * 状态变化只更新这几枚键，而不是每次点亮都遍历整块键盘（含行缓存）：
+     * 粘滞键通常只有 1~2 枚，遍历全部行在按键抬手路径上是纯浪费。
+     * 缓存行里的视图也在集合里，切回该层时不需要额外刷新；视图被回收后由弱引用清掉。
+     */
+    private val stickyModifierViews = WeakHashMap<KeyView, Unit>()
+    private var dispatchingMacroKeyAction = false
     private val statisticsKeys = WeakHashMap<KeyView, Unit>()
     private var statisticsLayout: org.fcitx.fcitx5.android.data.stats.StatsLayout? = null
     private var statisticsCapturePosted = false
@@ -120,7 +131,16 @@ abstract class BaseKeyboard(
         val editor: org.fcitx.fcitx5.android.input.EditorSessionTracker.Token?
     )
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        syncStickyModifierController()
+        refreshStickyModifierAppearance()
+        if (resources.configuration.orientation != layoutOrientation) postSplitReload()
+    }
+
     override fun onDetachedFromWindow() {
+        observedStickyModifierController?.removeListener(stickyModifierChangeListener)
+        observedStickyModifierController = null
         previewMacroInput.cancelAll()
         statisticsLayout = null
         super.onDetachedFromWindow()
@@ -234,7 +254,6 @@ abstract class BaseKeyboard(
     private val swipeSymbolDirection by prefs.keyboard.swipeSymbolDirection
 
     private val spaceSwipeMoveCursor = prefs.keyboard.spaceSwipeMoveCursor
-    private val spaceSwipeVerticalCursor = prefs.keyboard.spaceSwipeVerticalCursor
 
     /**
      * 空格键（[SpaceKey]/[MiniSpaceKey]）注册表：视图 + 它在布局里配置的划动动作。
@@ -369,8 +388,6 @@ abstract class BaseKeyboard(
 
     // 退格键"上滑清空"：长按进入连删后弹出提示条，手指滑进提示条区域即清空正文。
     private var backspaceClearPopup: PopupWindow? = null
-    private var backspaceClearPopupWidth = 0
-    private var backspaceClearPopupLeft = 0
     private var backspaceClearTriggered = false
 
     private val selectionSwipeThreshold = dp(10f)
@@ -392,6 +409,7 @@ abstract class BaseKeyboard(
     private val bounds = Rect()
     private lateinit var keyRows: List<ConstraintLayout>
     private var keyboardWaterRippleView: KeyboardWaterRippleView? = null
+    private val spreadRippleRequest: (KeyView, Float, Float) -> Unit = { key, _, _ -> requestKeyRipple(key) }
     private var cachedWaterRippleColor: Int? = null
     // 波纹中心换算用的窗口坐标缓冲区：按键与波纹层各取一次，避免每次点击分配数组。
     private val keyRippleLocation = IntArray(2)
@@ -416,6 +434,16 @@ abstract class BaseKeyboard(
     private val auxBarScrollableItemViews = mutableListOf<View>()
     // 与 [auxBarScrollableItemViews] 一一对应的自定义行高（KeyDef.rowHeightPercent）。
     private val auxBarScrollableItemRowHeights = mutableListOf<Float?>()
+    // 有编码（显示音节 tabs）时，固定在 tabs 下方的“最后一个自定义按键”承载容器；
+    // 高度取该键在无编码时的原始高度。
+    private var auxBarLastKeyHolder: LinearLayout? = null
+    private var auxBarLastKeyDef: KeyDef? = null
+    // 全部可见自定义按键的 rowHeightPercent，用于换算最后一个键的原始高度。
+    private var auxBarCustomRowHeights: List<Float?> = emptyList()
+    private val auxBarInnerLayoutListener =
+        View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            relayoutAuxBarLastKeyHolder()
+        }
     // scrollable 容器高度变化时重排自定义按键高度；挂在容器自身上，随容器一起回收。
     private val auxBarScrollableContainerLayoutListener =
         View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -474,7 +502,8 @@ abstract class BaseKeyboard(
         const val MAX_CACHED_ROWS = 12
     }
 
-    private var lastSplitLandscapeState = false
+    private var lastSplitState = false
+    private var layoutOrientation = Configuration.ORIENTATION_UNDEFINED
 
     // onSizeChanged 在**布局过程中**被调用：此时同步 reloadLayout（removeAllViews + 重新 addView）
     // 会在当前 measure/layout 途中改动视图树，刚加回来的行可能这一趟没被测量，留下 0 高度——
@@ -534,6 +563,9 @@ abstract class BaseKeyboard(
         return buildString {
             append(currentLayoutSignature())
             append("|split:").append(variant.isSplit)
+            auxBarConfig?.let {
+                append("|auxTabs:").append(it.tabVisibleCount).append(it.pinLastKey)
+            }
             // 分体中间键复制开关影响行结构，纳入签名以免切换后复用到旧的行集合。
             append("|splitDup:").append(
                 variant.isSplit && AppPrefs.getInstance().keyboard.splitKeyboardDuplicateMiddleKey.getValue()
@@ -548,15 +580,16 @@ abstract class BaseKeyboard(
             append("|composing:").append(composing)
             append("|gapScale:").append(horizontalGapScale)
             append("|border:").append(prefs.keyBorder.getValue()).append(prefs.keyBorderStroke.getValue())
-            append("|ripple:").append(prefs.keyRippleEffect.getValue())
+            append("|ripple:").append(prefs.keyRippleMode.getValue())
             append("|radius:").append(prefs.keyRadius.getValue())
+            append("|auxRadius:").append(prefs.auxBarRadius.getValue())
             append("|oval:").append(prefs.specialKeyOvalShape.getValue())
             append("|hMargins:").append(prefs.keyHorizontalMargin.getValue())
                 .append(",").append(prefs.keyHorizontalMarginLandscape.getValue())
             append("|vMargins:").append(prefs.keyVerticalMargin.getValue())
                 .append(",").append(prefs.keyVerticalMarginLandscape.getValue())
             append("|expandKeys:").append(AppPrefs.getInstance().keyboard.expandKeypressArea.getValue())
-            append("|splitGap:").append(splitKeyboardManager.getSplitGapPercent())
+            append("|splitGap:").append(splitGapPercent())
             append("|splitKeyAreaScale:").append(splitKeyAreaScale)
             // Rows are baked with the typefaces served at build time. Bump the signature
             // whenever the served font data changes so rows built while a font reload was
@@ -655,12 +688,15 @@ abstract class BaseKeyboard(
         auxBarScrollableContainer = null
         auxBarScrollableItemViews.clear()
         auxBarScrollableItemRowHeights.clear()
+        auxBarLastKeyHolder = null
+        auxBarLastKeyDef = null
+        auxBarCustomRowHeights = emptyList()
         auxBarKeyAdapter = null
         mainGridContainer = null
         cachedWaterRippleColor = null
-        keyboardWaterRippleView = KeyboardWaterRippleView(context).also { rippleView ->
-            add(rippleView, lParams(matchParent, matchParent))
-        }
+        keyboardWaterRippleView = if (ThemeManager.prefs.keyRippleMode.getValue() == KeyRippleMode.Spread) {
+            KeyboardWaterRippleView(context).also { add(it, lParams(matchParent, matchParent)) }
+        } else null
         spaceKeys.clear()
         // Drop queued recreations *before* releasing touch targets: that release flushes the
         // queue, and the rows about to be rebuilt (or re-registered) supersede it anyway —
@@ -669,10 +705,11 @@ abstract class BaseKeyboard(
         releaseAllTouchTargets()
         composeAwareKeys.clear()
 
-        val splitKeyboard = splitKeyboardManager.shouldUseSplitKeyboard(width)
+        layoutOrientation = resources.configuration.orientation
+        val splitKeyboard = splitKeyboardManager.shouldUseSplitKeyboard(resources, width)
         // 自动判定结果单独留存：onSizeChanged 靠它判断"这一趟宽度变化是否改变了自动分体
         // 状态"，预览的强制覆盖不该参与那个比较（预览宽度不会自己变到阈值）。
-        lastSplitLandscapeState = splitKeyboard
+        lastSplitState = splitKeyboard
         currentLayoutVariant = layoutVariantOverride ?: LayoutVariant.of(splitKeyboard)
         val splitLayout = currentLayoutVariant.isSplit
         val rows = keyLayout
@@ -741,9 +778,13 @@ abstract class BaseKeyboard(
                 }
                 isNestedScrollingEnabled = isVertical
                 overScrollMode = OVER_SCROLL_NEVER
+                // 系统滚动条会缩进到按钮内侧，改为自绘并贴靠最右边缘（超过 5 个音节才会出现）。
                 isVerticalScrollBarEnabled = false
                 isHorizontalScrollBarEnabled = false
-                if (isVertical) addOnLayoutChangeListener(auxBarScrollableRvLayoutListener)
+                if (isVertical) {
+                    addOnLayoutChangeListener(auxBarScrollableRvLayoutListener)
+                    addItemDecoration(EdgeScrollBarDecoration(this, dp(2), dp(1), dp(6)))
+                }
             }
             // Use the dominant text size in the current layout instead of the first
             // textual key, which may be a small special key.
@@ -766,7 +807,7 @@ abstract class BaseKeyboard(
                         // 辅助栏按键与主键盘按键共用同一套水波纹：不挂这个回调时，点九键
                         // 左侧辅助栏（？ ! " 符）完全不出波纹。中心仍由 requestKeyRipple
                         // 按窗口坐标换算，辅助栏整体偏移、纵向均分高度都不影响落点。
-                        keyView.onWaterRippleRequest = { view, _, _ -> requestKeyRipple(view) }
+                        bindWaterRipple(keyView)
                     }
                 }
             )
@@ -796,9 +837,18 @@ abstract class BaseKeyboard(
                 auxBarScrollableContainer = scrollableContainer
                 auxBarScrollableItemViews.clear()
                 auxBarScrollableItemRowHeights.clear()
-                auxBarInnerLayout.add(scrollableRv, lParams {
+                // 底部：有编码时展示“最后一个自定义按键”（原位置、原大小）。
+                val lastKeyHolder = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    visibility = View.GONE
+                }
+                auxBarLastKeyHolder = lastKeyHolder
+                auxBarInnerLayout.addOnLayoutChangeListener(auxBarInnerLayoutListener)
+                // 注意：scrollable 区只约束 top 与 above(pinned)，不能再 bottomOfParent，
+                // 否则会撑满整个高度、把 pinned 与最后一个按键挤出可视区。
+                // 宽度撑满辅助栏，滚动条才会贴在栏的最右边。
+                auxBarInnerLayout.add(scrollableRv, lParams(width = matchParent, height = 0) {
                     topOfParent()
-                    bottomOfParent()
                     centerHorizontally()
                     above(pinnedRv)
                 })
@@ -808,8 +858,12 @@ abstract class BaseKeyboard(
                     centerHorizontally()
                     above(pinnedRv)
                 })
-                auxBarInnerLayout.add(pinnedRv, lParams(height = wrapContent) {
+                auxBarInnerLayout.add(lastKeyHolder, lParams(height = wrapContent) {
                     bottomOfParent()
+                    centerHorizontally()
+                })
+                auxBarInnerLayout.add(pinnedRv, lParams(height = wrapContent) {
+                    above(lastKeyHolder)
                     centerHorizontally()
                     topMargin = vMargin
                 })
@@ -920,6 +974,7 @@ abstract class BaseKeyboard(
         keyboardWaterRippleView?.setOccluders(
             keyRows.flatMap { row -> row.children.mapNotNull { it as? KeyView }.toList() }
         )
+        refreshStickyModifierAppearance()
         Logx.i(LogTag.ColdStart,
             "${javaClass.simpleName}.reloadLayout rows=${keyRows.size} " +
                 "duration=${SystemClock.elapsedRealtime() - startedAt}ms"
@@ -949,10 +1004,17 @@ abstract class BaseKeyboard(
             return
         }
         val rv = auxBarScrollableRv
-        if (rv?.adapter != auxBarScrollableAdapter) {
-            rv?.adapter = auxBarScrollableAdapter
+        val adapter = if (hasTabs) auxBarScrollableAdapter else auxBarKeyAdapter
+        if (rv?.adapter !== adapter) {
+            rv?.stopScroll()
+            rv?.adapter = adapter
         }
-        auxBarScrollableAdapter?.updateActions(scrollable)
+        if (hasTabs) {
+            auxBarScrollableAdapter?.updateActions(scrollable)
+        } else {
+            auxBarScrollableAdapter?.updateActions(emptyList())
+            auxBarKeyAdapter?.updateKeys(customKeys)
+        }
         auxBarPinnedAdapter?.updateActions(pinned)
     }
 
@@ -972,7 +1034,7 @@ abstract class BaseKeyboard(
         val hasTabs = scrollable.isNotEmpty() || pinned.isNotEmpty()
 
         if (hasTabs) {
-            container.removeAllViews()
+            clearAuxBarKeyViews(container)
             auxBarScrollableItemViews.clear()
             auxBarScrollableItemRowHeights.clear()
             container.visibility = View.GONE
@@ -986,16 +1048,18 @@ abstract class BaseKeyboard(
                 tabsRv.stopScroll()
                 tabsRv.scrollToPosition(0)
             }
+            showAuxBarLastKey(if (auxBarConfig?.pinLastKey == true) customKeys else emptyList())
             relayoutVerticalAuxBarTabs()
             return
         }
 
+        showAuxBarLastKey(emptyList())
         tabsRv.stopScroll()
         tabsRv.visibility = View.GONE
         container.visibility = View.VISIBLE
         scrollableAdapter.updateActions(emptyList())
         tabsRv.scrollToPosition(0)
-        container.removeAllViews()
+        clearAuxBarKeyViews(container)
         auxBarScrollableItemViews.clear()
         auxBarScrollableItemRowHeights.clear()
 
@@ -1014,17 +1078,92 @@ abstract class BaseKeyboard(
     }
 
     /**
-     * 根据纵向 tabs RecyclerView 当前高度设置 item 高度。六个及以下 tab 均分可用高度；
-     * 超过六个 tab 时只显示约六个半行，交给 RecyclerView 滚动。
+     * 有编码时在 tabs 下方固定显示最后一个自定义辅助按键。一般保留无编码时的高度；
+     * 键过高时压缩以保证音节仍可见。没有自定义按键或无编码时隐藏。
+     */
+    private fun showAuxBarLastKey(customKeys: List<KeyDef>) {
+        val holder = auxBarLastKeyHolder ?: return
+        val visible = customKeys.take(keyRows.size)
+        val last = visible.lastOrNull()
+        val keyAdapter = auxBarKeyAdapter
+        if (last == null || keyAdapter == null) {
+            clearAuxBarKeyViews(holder)
+            holder.visibility = View.GONE
+            auxBarLastKeyDef = null
+            auxBarCustomRowHeights = emptyList()
+            return
+        }
+        auxBarCustomRowHeights = visible.map { it.rowHeightPercent?.takeIf { p -> p in 1f..100f } }
+        if (auxBarLastKeyDef !== last || holder.childCount == 0) {
+            clearAuxBarKeyViews(holder)
+            val item = keyAdapter.createItemView(holder, last)
+            val keyView = item.tag as? KeyView
+            if (keyView != null && last.composeOverride != null) {
+                gestureBaselines[keyView]?.let { baseline ->
+                    composeAwareKeys += ComposeAwareKey(last, keyView, baseline)
+                }
+            }
+            holder.addView(item)
+            auxBarLastKeyDef = last
+        }
+        holder.visibility = View.VISIBLE
+        relayoutAuxBarLastKeyHolder()
+    }
+
+    /** Remove auxiliary views from the registries before their containers leave the tree. */
+    private fun clearAuxBarKeyViews(container: LinearLayout) {
+        for (index in 0 until container.childCount) {
+            val keyView = container.getChildAt(index).tag as? KeyView ?: continue
+            removeSpaceKeyEntry(keyView)
+            composeAwareKeys.removeAll { it.keyView === keyView }
+            pendingComposeRecreations = pendingComposeRecreations
+                ?.filterNot { it.keyView === keyView }
+                ?.takeIf { it.isNotEmpty() }
+        }
+        container.removeAllViews()
+    }
+
+    /** Prefer the idle key height, while reserving at least half the bar for syllables. */
+    private fun relayoutAuxBarLastKeyHolder() {
+        val holder = auxBarLastKeyHolder ?: return
+        if (holder.visibility != View.VISIBLE) return
+        val child = holder.getChildAt(0) ?: return
+        val total = auxBarInnerContainer?.height ?: 0
+        // The inner container's layout listener will retry after its size becomes available.
+        if (total <= 0) return
+        val count = auxBarCustomRowHeights.size
+        if (count == 0) return
+        val heights = if (auxBarCustomRowHeights.any { it != null }) {
+            val percents = resolveHeightPercents(auxBarCustomRowHeights)
+            var used = 0
+            IntArray(count) { i ->
+                val h = if (i == count - 1) total - used
+                else (total * percents[i] / 100f).roundToInt()
+                h.coerceAtLeast(0).also { used += it }
+            }
+        } else {
+            IntArray(count) { total / count }
+        }
+        val h = heights[count - 1].coerceAtMost(total / 2)
+        val lp = child.layoutParams as? LinearLayout.LayoutParams
+            ?: LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h)
+        if (lp.height != h) {
+            lp.height = h
+            child.layoutParams = lp
+        }
+    }
+
+    /**
+     * 根据纵向 tabs RecyclerView 当前高度设置 item 高度。不超过可见数量的 tab 均分
+     * 可用高度；更多时按 [AuxBarConfig.tabVisibleCount] 显示并显示滚动条，交给 RecyclerView 滚动。
      */
     private fun relayoutVerticalAuxBarTabs() {
         val rv = auxBarScrollableRv ?: return
         val adapter = auxBarScrollableAdapter ?: return
-        if (rv.height <= 0) {
-            rv.post { relayoutVerticalAuxBarTabs() }
-            return
-        }
-        val heights = resolveVerticalAuxBarTabItemHeights(rv.height, adapter.itemCount)
+        // A zero-height viewport may persist; its layout listener retries when it gains height.
+        if (rv.height <= 0) return
+        val visibleCount = auxBarConfig?.tabVisibleCount ?: AuxBarConfig.DEFAULT_TAB_VISIBLE_COUNT
+        val heights = resolveVerticalAuxBarTabItemHeights(rv.height, adapter.itemCount, visibleCount)
         adapter.setVerticalItemHeights(heights)
     }
 
@@ -1143,7 +1282,7 @@ abstract class BaseKeyboard(
     open fun preferredKeyboardHeightPercentOverride(): Int? = null
 
     private fun splitGapPercent(): Float {
-        return splitKeyboardManager.getSplitGapPercent()
+        return splitKeyboardManager.getSplitGapPercent(resources.configuration.orientation) / 100f
     }
 
     /**
@@ -1296,9 +1435,7 @@ abstract class BaseKeyboard(
     private fun buildSplitRow(row: List<KeyDef>, keyViews: List<KeyView>, keyAreaScale: Float): ConstraintLayout = constraintLayout {
         clipChildren = false
         clipToPadding = false
-        keyViews.forEach { keyView ->
-            keyView.onWaterRippleRequest = { view, _, _ -> requestKeyRipple(view) }
-        }
+        keyViews.forEach(::bindWaterRipple)
         if (row.isEmpty()) return@constraintLayout
         val gap = splitGapPercent()
         // 关闭中缝对齐时用的是**绝对**宽度（= 合体状态下的键宽），见 SplitRowWidths.unalignedWidths。
@@ -1516,9 +1653,7 @@ abstract class BaseKeyboard(
     private fun buildRegularRow(row: List<KeyDef>, keyViews: List<KeyView>): ConstraintLayout = constraintLayout Row@{
         clipChildren = false
         clipToPadding = false
-        keyViews.forEach { keyView ->
-            keyView.onWaterRippleRequest = { view, _, _ -> requestKeyRipple(view) }
-        }
+        keyViews.forEach(::bindWaterRipple)
         var totalWidth = 0f
         keyViews.forEachIndexed { index, view ->
             add(view, lParams {
@@ -1598,6 +1733,10 @@ abstract class BaseKeyboard(
             waterRippleColor(),
             waterRippleRadiusPx(view)
         )
+    }
+
+    private fun bindWaterRipple(key: KeyView) {
+        key.onWaterRippleRequest = if (keyboardWaterRippleView != null) spreadRippleRequest else null
     }
 
     private fun waterRippleRadiusPx(view: View): Float {
@@ -1699,10 +1838,38 @@ abstract class BaseKeyboard(
         rows.forEach(::visit)
     }
 
+    private fun syncStickyModifierController() {
+        val controller = getService()?.stickyModifiers
+        if (observedStickyModifierController === controller) return
+        observedStickyModifierController?.removeListener(stickyModifierChangeListener)
+        observedStickyModifierController = controller
+        controller?.addListener(stickyModifierChangeListener)
+    }
+
+    private fun refreshStickyModifierAppearance(view: KeyView) {
+        val modifier = view.stickyModifier
+        if (modifier == null) {
+            view.isActivated = false
+            return
+        }
+        // 键面只按真实状态点亮；按下反馈交给通用按压高亮。
+        val latched = getService()?.stickyModifiers?.isLatched(modifier) == true
+        view.isActivated = latched
+    }
+
+    private fun refreshStickyModifierAppearance() {
+        val controller = getService()?.stickyModifiers
+        stickyModifierViews.keys.toList().forEach { view ->
+            val modifier = view.stickyModifier ?: return@forEach
+            view.isActivated = controller?.isLatched(modifier) == true
+        }
+    }
+
     fun refreshIconTheme() {
         forEachKeyViewIncludingCachedRows { keyView ->
             when (keyView) {
                 is AltTextKeyView -> keyView.reapplyIconThemeOverride()
+                is IconTextKeyView -> keyView.reapplyIconThemeOverride()
                 is ImageAltTextKeyView -> keyView.reapplyIconThemeOverride()
                 is ImageTextKeyView -> keyView.reapplyIconThemeOverride()
                 is ImageKeyView -> keyView.reapplyIconThemeOverride()
@@ -1781,10 +1948,17 @@ abstract class BaseKeyboard(
         val activeAppearance = appearanceOverride ?: resolvedAppearance
         return when (activeAppearance) {
             is KeyDef.Appearance.ToolbarText -> ToolbarTextKeyView(context, theme, activeAppearance, horizontalGapScale)
-            is KeyDef.Appearance.AltText -> AltTextKeyView(context, theme, activeAppearance, horizontalGapScale, activeDef.effectiveIconSlot)
+            is KeyDef.Appearance.AltText -> AltTextKeyView(
+                context, theme, activeAppearance, horizontalGapScale, activeDef.effectiveIconSlot,
+                letterIconPair = activeDef.effectiveLetterIconPair,
+                canWidenIconSlot = activeDef.iconSlotOverride != null
+            )
             is KeyDef.Appearance.ImageAltText -> ImageAltTextKeyView(context, theme, activeAppearance, horizontalGapScale, activeDef.effectiveIconSlot)
             is KeyDef.Appearance.ImageText -> ImageTextKeyView(context, theme, activeAppearance, horizontalGapScale, activeDef.effectiveIconSlot)
-            is KeyDef.Appearance.Text -> TextKeyView(context, theme, activeAppearance, horizontalGapScale)
+            is KeyDef.Appearance.Text -> activeDef.effectiveIconSlot?.let { slot ->
+                IconTextKeyView(context, theme, activeAppearance, horizontalGapScale, slot,
+                    canWidenIconSlot = activeDef.iconSlotOverride != null)
+            } ?: TextKeyView(context, theme, activeAppearance, horizontalGapScale)
             is KeyDef.Appearance.Image -> ImageKeyView(
                 context,
                 theme,
@@ -1864,10 +2038,7 @@ abstract class BaseKeyboard(
                                         }
                                     }
                                     SwipeAxis.Y -> {
-                                        // 关闭上下移光标时只吞掉纵向划动，抬手时按一次点击处理
-                                        if (countY != 0 && !spaceSwipeVerticalCursor.getValue()) {
-                                            true
-                                        } else if (countY != 0) {
+                                        if (countY != 0) {
                                             val sym =
                                                 if (countY > 0) FcitxKeyMapping.FcitxKey_Down else FcitxKeyMapping.FcitxKey_Up
                                             val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
@@ -1886,18 +2057,9 @@ abstract class BaseKeyboard(
                             }
                         }
                         GestureType.Up -> {
-                            val lockedAxis = swipeDirectionLocked
                             // Reset direction lock on finger up
                             swipeDirectionLocked = null
                             onAction(KeyAction.VoiceInputHoldEnd)
-                            // 快打时手指离键常带出一点上下拖动：不移光标时当作点按空格，
-                            // 返回 true 让本次不再重复触发点击
-                            if (cursorMode && lockedAxis == SwipeAxis.Y &&
-                                !spaceSwipeVerticalCursor.getValue()
-                            ) {
-                                view.performClick()
-                                return@OnGestureListener true
-                            }
                             // 划动模式：抬手时按总位移方向触发用户配置的动作，语义与其它
                             // 键的 Behavior.Swipe 一致（一次划动只触发一次）。光标模式不触发。
                             if (
@@ -2181,7 +2343,10 @@ abstract class BaseKeyboard(
         // keep the same view instance to avoid touch race and expensive hierarchy churn.
         // 合成态可能换成另一枚外观（含另一枚图标槽位）：视图只在构造时绑定图标槽位，
         // 槽位不同就必须重建，否则键面继续显示普通态的主题图标。
-        val iconSlotChanged = currentView.themedIconSlot != newDef.effectiveIconSlot
+        val iconSlotChanged = currentView.themedIconSlot != newDef.effectiveIconSlot ||
+            currentView.themedLetterIconPair != newDef.effectiveLetterIconPair ||
+            ((currentView is AltTextKeyView || currentView is IconTextKeyView) &&
+                currentView.canWidenIconSlot != (newDef.iconSlotOverride != null))
 
         return iconSlotChanged ||
             oldAppearance.variant != newAppearance.variant ||
@@ -2221,28 +2386,33 @@ abstract class BaseKeyboard(
         appearance: KeyDef.Appearance
     ) {
         val oldView = item.keyView
-        val parent = oldView.parent as? ConstraintLayout ?: return
+        val parent = oldView.parent as? ViewGroup ?: return
         val index = parent.indexOfChild(oldView)
         if (index < 0) return
         val oldLayoutParams = oldView.layoutParams
         val copiedLayoutParams = when (oldLayoutParams) {
             is ConstraintLayout.LayoutParams -> ConstraintLayout.LayoutParams(oldLayoutParams)
+            is FrameLayout.LayoutParams -> FrameLayout.LayoutParams(oldLayoutParams)
+            is LinearLayout.LayoutParams -> LinearLayout.LayoutParams(oldLayoutParams)
             is ViewGroup.LayoutParams -> ViewGroup.LayoutParams(oldLayoutParams)
             else -> oldLayoutParams
         }
         val newView = createKeyView(def, registerComposeAware = false, appearanceOverride = appearance)
         applyConfiguredFonts(newView)
+        newView.layoutMarginLeft = oldView.layoutMarginLeft
+        newView.layoutMarginRight = oldView.layoutMarginRight
         // Keep the same identity so sibling constraints (leftToRight/rightToLeft) remain valid.
         newView.id = oldView.id
         newView.tag = oldView.tag
         // Preserve water ripple request callback on recreated view
-        newView.onWaterRippleRequest = { view, _, _ -> requestKeyRipple(view) }
+        bindWaterRipple(newView)
         parent.removeViewAt(index)
         if (copiedLayoutParams != null) {
             parent.addView(newView, index, copiedLayoutParams)
         } else {
             parent.addView(newView, index)
         }
+        if (parent.tag === oldView) parent.tag = newView
         item.keyView = newView
         // createKeyView 已把 newView 登记进 spaceKeys（若它是空格键）；旧实例必须出表，
         // 否则设置监听器会继续改脱离视图树的旧视图，且每次重绑都留一条记录。
@@ -2590,6 +2760,10 @@ abstract class BaseKeyboard(
         }
     }.apply {
         directionalSwipeLabels = source.directionalSwipeLabels
+        activeBackgroundColor = source.activeBackgroundColor
+        activeBackgroundColorMonet = source.activeBackgroundColorMonet
+        activeTextColor = source.activeTextColor
+        activeTextColorMonet = source.activeTextColorMonet
     }
 
     private fun applyAppearance(view: KeyView, appearance: KeyDef.Appearance) {
@@ -2617,6 +2791,10 @@ abstract class BaseKeyboard(
             is ToolbarTextKeyView -> if (appearance is KeyDef.Appearance.ToolbarText) {
                 view.label.text = appearance.displayText
             }
+            is IconTextKeyView -> if (appearance is KeyDef.Appearance.Text) {
+                view.mainText.text = appearance.displayText
+                view.reapplyIconThemeOverride()
+            }
             is TextKeyView -> if (appearance is KeyDef.Appearance.Text) {
                 view.mainText.text = appearance.displayText
             }
@@ -2625,6 +2803,38 @@ abstract class BaseKeyboard(
                 view.reapplyIconThemeOverride()
             }
         }
+    }
+
+    private fun bindStickyModifierGesture(view: KeyView, action: StickyModifierAction?) {
+        val oldOnGestureListener = view.onGestureListener ?: OnGestureListener.Empty
+        view.onGestureListener = OnGestureListener { currentView, event ->
+            currentView as KeyView
+            when (event.type) {
+                GestureType.Down -> if (action != null && currentView.stickyModifierGesture == null) {
+                    val id = getService()?.stickyModifiers?.onDown(action.modifier)
+                    if (id != null) {
+                        currentView.stickyModifierGesture = StickyModifierGesture(action.modifier, id)
+                    }
+                }
+                GestureType.Up -> finishStickyModifierGesture(
+                    currentView, event.clickEligible, event.cancelled
+                )
+                else -> {}
+            }
+            oldOnGestureListener.onGesture(currentView, event)
+        }
+        // 离开窗口/行复用时收尾未抬手的手势，避免 pending 状态跨视图泄漏。
+        view.onCancelGesturesListener = { currentView ->
+            finishStickyModifierGesture(currentView as KeyView, clickEligible = false, cancelled = true)
+        }
+    }
+
+    private fun finishStickyModifierGesture(view: KeyView, clickEligible: Boolean, cancelled: Boolean) {
+        val gesture = view.stickyModifierGesture ?: return
+        view.stickyModifierGesture = null
+        getService()?.stickyModifiers?.onUp(
+            gesture.modifier, gesture.id, clickEligible, cancelled
+        )
     }
 
     private fun applyBehaviorPopupBindings(
@@ -2647,6 +2857,15 @@ abstract class BaseKeyboard(
         view.swipeThresholdX = baseline.swipeThresholdX
         view.swipeThresholdY = baseline.swipeThresholdY
         view.onGestureListener = baseline.onGestureListener
+        view.onCancelGesturesListener = null
+        val stickyAction = behaviors.asSequence()
+            .mapNotNull { (it as? KeyDef.Behavior.Press)?.action as? StickyModifierAction }
+            .firstOrNull()
+        view.stickyModifier = stickyAction?.modifier
+        if (stickyAction != null) stickyModifierViews[view] = Unit else stickyModifierViews.remove(view)
+        // 粘滞键点亮时的键面颜色由专门的激活配色表达；按下时照常走通用按压高亮。
+        view.setStickyActive(stickyAction != null)
+        refreshStickyModifierAppearance(view)
 
         val interactive = behaviors.isNotEmpty() || !popup.isNullOrEmpty()
         view.isEnabled = interactive
@@ -2657,6 +2876,9 @@ abstract class BaseKeyboard(
         // （那样缓存行会带着旧值，改设置不生效）。方法开头刚清空过 repeat 回调，
         // 这里统一重绑：创建、compose 重绑、行复用之外的路径都经过本方法。
         refreshSpaceRepeatBinding(view)
+        if (stickyAction != null || view.stickyModifierGesture != null) {
+            bindStickyModifierGesture(view, stickyAction)
+        }
 
         var hasLongPressBehavior = false
         behaviors.forEach {
@@ -2664,14 +2886,17 @@ abstract class BaseKeyboard(
                 is KeyDef.Behavior.Press -> {
                     val action = it.action
                     view.letterTapHandoverEnabled = !vivoKeypressWorkaround && action.isSingleVirtualLetterTap()
-                    view.setOnClickListener { _ ->
-                        onAction(action)
+                    if (action !is StickyModifierAction) {
+                        view.setOnClickListener { _ ->
+                            onStickyConsumableAction(action)
+                        }
                     }
                 }
                 is KeyDef.Behavior.LongPress -> {
                     hasLongPressBehavior = true
                     view.setOnLongClickListener { _ ->
-                        onAction(it.action)
+                        // 长按行为等价于单键 tap 时同样消费粘滞组合，否则普通派发。
+                        onStickyConsumableAction(it.action)
                         true
                     }
                 }
@@ -2693,18 +2918,25 @@ abstract class BaseKeyboard(
                     view.swipeThresholdY = inputSwipeThreshold
                     val oldOnGestureListener = view.onGestureListener ?: OnGestureListener.Empty
                     view.onGestureListener = OnGestureListener { currentView, event ->
-                        when (event.type) {
+                        // 先交给内层监听器：粘滞键在 Up 上收尾 pending 手势，滑动消费
+                        // 不能短路这次投递，否则 stickyModifierGesture 会一直挂起，
+                        // 下一次按下被当成重复手势而忽略。
+                        val innerConsumed = oldOnGestureListener.onGesture(currentView, event)
+                        val swipeConsumed = when (event.type) {
                             GestureType.Up -> {
                                 val action = selectSwipeAction(currentView, event.totalY, it)
                                 if (!event.consumed && action != null) {
-                                    onAction(action)
+                                    // 该入口只产生上滑/下滑动作（按 totalY 判定），
+                                    // 单键行为同样消费粘滞组合；左右滑动不走这里。
+                                    onStickyConsumableAction(action)
                                     true
                                 } else {
                                     false
                                 }
                             }
                             else -> false
-                        } || oldOnGestureListener.onGesture(currentView, event)
+                        }
+                        innerConsumed || swipeConsumed
                     }
                 }
                 is KeyDef.Behavior.DoubleTap -> {
@@ -2836,31 +3068,33 @@ abstract class BaseKeyboard(
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // A rotation can change the gap even when the available width and split state stay the same.
+        if (newConfig.orientation != layoutOrientation) postSplitReload()
+    }
+
+    private fun splitStateChanged(widthPx: Int): Boolean =
+        layoutVariantOverride == null &&
+            splitKeyboardManager.shouldUseSplitKeyboard(resources, widthPx) != lastSplitState
+
+    private fun postSplitReload() {
+        if (pendingSplitReload) return
+        pendingSplitReload = true
+        post {
+            pendingSplitReload = false
+            if (isAttachedToWindow &&
+                (layoutOrientation != resources.configuration.orientation || splitStateChanged(width))
+            ) {
+                refreshStyle()
+            }
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
 
-        // Re-evaluate split keyboard when view width changes.
-        // 推迟到本趟布局结束后再 reload：onSizeChanged 期间改视图树会让新行漏测量而塌成一行
-        // （浮动键盘来回拖宽反复越过阈值时必现）。post 保证在稳定态重建，随后的 requestLayout
-        // 触发一趟干净布局；pendingSplitReload 合并连续回调，拖动期间不重复排队。
-        if (w != oldw) {
-            val shouldSplit = splitKeyboardManager.shouldUseSplitKeyboard(w)
-            if (shouldSplit != lastSplitLandscapeState && !pendingSplitReload) {
-                pendingSplitReload = true
-                post {
-                    pendingSplitReload = false
-                    if (!isAttachedToWindow) return@post
-                    // 拖动可能已把宽度改到别处，按最新宽度重判，避免基于过期决定重建。
-                    val latestShouldSplit = splitKeyboardManager.shouldUseSplitKeyboard(width)
-                    if (latestShouldSplit != lastSplitLandscapeState) {
-                        reloadLayout()
-                        reapplyTextScale()
-                        onStyleRefreshFinished()
-                        requestLayout()
-                    }
-                }
-            }
-        }
+        if (w != oldw && splitStateChanged(w)) postSplitReload()
 
         val (x, y) = intArrayOf(0, 0).also { getLocationInWindow(it) }
         bounds.set(x, y, x + width, y + height)
@@ -3059,6 +3293,151 @@ abstract class BaseKeyboard(
             when (action) {
                 is MacroAction -> executeMacro(preprocessMacroAction(action, source))
                 else -> keyActionListener?.onKeyAction(action, source)
+            }
+        }
+    }
+
+    /**
+     * 可消费粘滞修饰键的手势入口：单击 tap、长按、上滑、下滑共用。
+     *
+     * 判定看「最终动作」而不是手势：只有动作等价于一次单键 tap
+     * （[KeyAction.FcitxKeyAction] / [KeyAction.SymAction] / 单键 Tap 宏）才消费组合，
+     * 其余动作（多步宏、文本、弹窗等）仍走普通 [onAction]。
+     * Repeat、双击、左右滑动与弹窗不经过这里，永不消费。
+     */
+    private fun onStickyConsumableAction(action: KeyAction) {
+        val service = getService()
+        val listener = keyActionListener
+        if (service == null || listener == null || !service.stickyModifiers.hasActiveModifiers) {
+            onAction(action)
+            return
+        }
+        // 自定义布局的普通字母/符号是「单键 Tap 宏」，与普通按键等价，同样消费粘滞组合。
+        val stickyAction: KeyAction? = when (action) {
+            is KeyAction.FcitxKeyAction, is KeyAction.SymAction -> action
+            is MacroAction -> action.singleFcitxTapCode()?.let { code ->
+                val key = resolveMacroKey(code)
+                KeyAction.FcitxKeyAction(code, key.scanCode, key.states)
+            }
+            else -> null
+        }
+        if (stickyAction != null && consumeStickyTap(service, listener, stickyAction)) return
+        onAction(action)
+    }
+
+    /**
+     * 消费粘滞组合并投递这一次按键。
+     *
+     * - 仅 Shift + 字母：大写 keysym 走虚拟键，交给 Rime 组成候选（不上屏原文）。
+     * - 其它组合（含 Ctrl/Alt，或仅 Shift + 非字母）：模拟物理修饰键与按键，
+     *   先由 Rime 处理；未消费的事件由服务端带 metaState 转发给宿主应用，
+     *   从而实现 Ctrl+A 之类的真实快捷键，且不会 `commitText`。
+     *
+     * 返回 false 表示没有可消费的组合（调用方继续普通派发）。
+     */
+    private fun consumeStickyTap(
+        service: org.fcitx.fcitx5.android.input.FcitxInputMethodService,
+        listener: KeyActionListener,
+        action: KeyAction
+    ): Boolean {
+        val editor = service.editorSession.capture() ?: return false
+        val consumption = service.stickyModifiers.consume() ?: return false
+        try {
+            val shiftLetter = action.stickyShiftLetterAction()
+                ?.takeIf { consumption.modifiers == listOf(StickyModifier.Shift) }
+            if (shiftLetter != null) {
+                onStickyShiftLetter()
+                listener.onKeyAction(shiftLetter, KeyActionListener.Source.Keyboard)
+                // 与旧行为一致：编辑器已失效时不再补发残留 Up。
+                if (editor.isCurrent()) {
+                    listener.onKeyAction(
+                        when (shiftLetter) {
+                            is KeyAction.FcitxKeyAction -> shiftLetter.copy(up = true)
+                            is KeyAction.SymAction -> shiftLetter.copy(up = true)
+                            else -> shiftLetter
+                        },
+                        KeyActionListener.Source.Keyboard
+                    )
+                }
+                return true
+            }
+            val target = stickyShortcutTarget(action)
+            if (target == null) {
+                Timber.w("Sticky modifier shortcut has no Android key code: %s", action)
+                return true
+            }
+            val modifiers = if (target.shift && StickyModifier.Shift !in consumption.modifiers) {
+                consumption.modifiers + StickyModifier.Shift
+            } else consumption.modifiers
+            sendStickyShortcut(service, editor, modifiers, target.keyCode, target.scanCode)
+            return true
+        } finally {
+            service.stickyModifiers.finish(consumption)
+        }
+    }
+
+    /** A physical key plus the Shift needed to produce its symbol (e.g. underscore). */
+    private data class StickyShortcutTarget(
+        val keyCode: Int,
+        val scanCode: Int,
+        val shift: Boolean
+    )
+
+    private fun stickyShortcutTarget(action: KeyAction): StickyShortcutTarget? = when (action) {
+        is KeyAction.FcitxKeyAction -> {
+            val key = resolveMacroKey(action.act)
+            if (key.keyCode >= 0) {
+                // Layouts also use uppercase names such as "A" for ordinary shortcut keys.
+                // Only a symbol's required Shift is implicit here; sticky Shift is explicit.
+                StickyShortcutTarget(key.keyCode, key.scanCode, shouldShiftSymbol(action.act))
+            } else null
+        }
+        is KeyAction.SymAction -> {
+            val symbol = action.sym.sym.takeIf { it in 0x20..0x7e }?.toChar()?.toString()
+            val key = symbol?.let(::resolveMacroKey)
+            val keyCode = key?.keyCode?.takeIf { it >= 0 } ?: action.sym.keyCode
+            if (keyCode == KeyEvent.KEYCODE_UNKNOWN) null else {
+                StickyShortcutTarget(
+                    keyCode,
+                    mapFcitxToScanCode(symbol.orEmpty(), keyCode),
+                    symbol?.let(::shouldShiftSymbol) == true
+                )
+            }
+        }
+        else -> null
+    }
+
+    /** Called once for a composed virtual letter, before its matching Down/Up pair. */
+    protected open fun onStickyShiftLetter() = Unit
+
+    /**
+     * 按 [stickyShortcutEvents] 的顺序投递模拟物理键。
+     *
+     * 所有仍在按下的键都在 finally 里逆序释放，异常或编辑器切换都不会留下按住的修饰键；
+     * 释放统一走 [FcitxInputMethodService.releaseMacroKey]，编辑器已失效时只平衡计数、不投递。
+     */
+    private fun sendStickyShortcut(
+        service: org.fcitx.fcitx5.android.input.FcitxInputMethodService,
+        editor: org.fcitx.fcitx5.android.input.EditorSessionTracker.Token,
+        modifiers: List<StickyModifier>,
+        keyCode: Int,
+        scanCode: Int
+    ) {
+        val held = mutableListOf<StickyShortcutEvent>()
+        try {
+            for (event in stickyShortcutEvents(modifiers, keyCode, scanCode)) {
+                if (!event.down) continue
+                if (!editor.isCurrent()) break
+                service.sendSimulatedKeyEvent(
+                    event.keyCode, event.scanCode, KeyEvent.ACTION_DOWN, fromMacro = true
+                )
+                held += event
+            }
+        } finally {
+            held.asReversed().forEach {
+                service.releaseMacroKey(
+                    it.keyCode, it.scanCode, editor, cancelled = !editor.isCurrent()
+                )
             }
         }
     }
@@ -3317,9 +3696,9 @@ abstract class BaseKeyboard(
     private fun showBackspaceClearPopup(anchorView: View) {
         dismissBackspaceClearPopup()
         backspaceClearTriggered = false
+        val popupWidth = anchorView.width * 2
         val popupHeight = dp(40)
         val textView = TextView(context).apply {
-            maxLines = 1
             // 合成中上滑只清编码区（发 Escape），提示条显示 "Esc"；非合成时清空整个
             // 输入框，沿用原"上滑清空"文案。
             text = if (composing) "Esc" else context.getString(R.string.backspace_swipe_to_clear)
@@ -3332,22 +3711,12 @@ abstract class BaseKeyboard(
             }
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        // 文案较长（如英文）时按单行文字宽度加宽，避免换行后被固定高度裁掉。
-        val textWidth = textView.paint.measureText(textView.text.toString()).toInt() +
-            textView.paddingLeft + textView.paddingRight + dp(4)
-        val popupWidth = maxOf(anchorView.width * 2, textWidth)
-        backspaceClearPopupWidth = popupWidth
         val popup = PopupWindow(textView, popupWidth, popupHeight, false).apply {
             isTouchable = false
             isOutsideTouchable = false
             animationStyle = 0
         }
-        // 以键中心居中，但限制在键盘范围内，避免靠边时被系统推移而与命中区域错位。
-        val anchorLeft = IntArray(2).also { anchorView.getLocationInWindow(it) }[0] -
-            IntArray(2).also { getLocationInWindow(it) }[0]
-        val centered = -(popupWidth - anchorView.width) / 2
-        val xOffset = centered.coerceIn(-anchorLeft, maxOf(-anchorLeft, width - anchorLeft - popupWidth))
-        backspaceClearPopupLeft = xOffset
+        val xOffset = -(anchorView.width / 2)
         val yOffset = -(popupHeight + anchorView.height)
         popup.showAsDropDown(anchorView, xOffset, yOffset)
         backspaceClearPopup = popup
@@ -3361,14 +3730,14 @@ abstract class BaseKeyboard(
     /**
      * 手指是否落在提示条区域内。
      *
-     * 坐标是相对退格键的：横向范围与弹出时实际使用的偏移和宽度一致，纵向位于键上方
+     * 坐标是相对退格键的：提示条横向以键中心对齐、宽度为键宽的两倍，纵向位于键上方
      * 一个提示条高度的范围内。
      */
     private fun checkBackspaceClearPopupHit(anchorView: View, touchX: Float, touchY: Float): Boolean {
         backspaceClearPopup ?: return false
-        val popupWidth = backspaceClearPopupWidth
+        val popupWidth = anchorView.width * 2
         val popupHeight = dp(40)
-        val popupLeft = backspaceClearPopupLeft.toFloat()
+        val popupLeft = -(anchorView.width / 2).toFloat()
         val popupRight = popupLeft + popupWidth
         return touchX in popupLeft..popupRight && touchY in -(popupHeight.toFloat())..0f
     }
@@ -3419,7 +3788,7 @@ abstract class BaseKeyboard(
             "Enter" -> android.view.KeyEvent.KEYCODE_ENTER
             "Tab" -> android.view.KeyEvent.KEYCODE_TAB
             "Escape" -> android.view.KeyEvent.KEYCODE_ESCAPE
-            "Space" -> android.view.KeyEvent.KEYCODE_SPACE
+            "Space", " " -> android.view.KeyEvent.KEYCODE_SPACE
             "Delete" -> android.view.KeyEvent.KEYCODE_FORWARD_DEL
             "BackSpace" -> android.view.KeyEvent.KEYCODE_DEL
             "Home" -> android.view.KeyEvent.KEYCODE_MOVE_HOME
@@ -3479,38 +3848,38 @@ abstract class BaseKeyboard(
             "8" -> android.view.KeyEvent.KEYCODE_8
             "9" -> android.view.KeyEvent.KEYCODE_9
             // Shift+number symbols on standard layouts.
-            "exclam", "Exclam" -> android.view.KeyEvent.KEYCODE_1
-            "at", "At" -> android.view.KeyEvent.KEYCODE_2
-            "numbersign", "Numbersign" -> android.view.KeyEvent.KEYCODE_3
-            "dollar", "Dollar" -> android.view.KeyEvent.KEYCODE_4
-            "percent", "Percent" -> android.view.KeyEvent.KEYCODE_5
-            "asciicircum", "Asciicircum" -> android.view.KeyEvent.KEYCODE_6
-            "ampersand", "Ampersand" -> android.view.KeyEvent.KEYCODE_7
-            "asterisk", "Asterisk", "multiply", "Multiply" -> android.view.KeyEvent.KEYCODE_8
+            "exclam", "Exclam", "!" -> android.view.KeyEvent.KEYCODE_1
+            "at", "At", "@" -> android.view.KeyEvent.KEYCODE_2
+            "numbersign", "Numbersign", "#" -> android.view.KeyEvent.KEYCODE_3
+            "dollar", "Dollar", "$" -> android.view.KeyEvent.KEYCODE_4
+            "percent", "Percent", "%" -> android.view.KeyEvent.KEYCODE_5
+            "asciicircum", "Asciicircum", "^" -> android.view.KeyEvent.KEYCODE_6
+            "ampersand", "Ampersand", "&" -> android.view.KeyEvent.KEYCODE_7
+            "asterisk", "Asterisk", "multiply", "Multiply", "*" -> android.view.KeyEvent.KEYCODE_8
             // Parentheses are produced from Shift+9/Shift+0 on standard layouts.
-            "parenleft", "Parenleft" -> android.view.KeyEvent.KEYCODE_9
-            "parenright", "Parenright" -> android.view.KeyEvent.KEYCODE_0
+            "parenleft", "Parenleft", "(" -> android.view.KeyEvent.KEYCODE_9
+            "parenright", "Parenright", ")" -> android.view.KeyEvent.KEYCODE_0
             // Symbol keys (only Android-supported keycodes)
-            "minus", "Minus" -> android.view.KeyEvent.KEYCODE_MINUS
-            "underscore", "Underscore" -> android.view.KeyEvent.KEYCODE_MINUS
-            "equal", "Equal" -> android.view.KeyEvent.KEYCODE_EQUALS
-            "plus", "Plus", "Add" -> android.view.KeyEvent.KEYCODE_EQUALS
-            "bracketleft", "Bracketleft", "Bracket_L" -> android.view.KeyEvent.KEYCODE_LEFT_BRACKET
-            "braceleft", "Braceleft" -> android.view.KeyEvent.KEYCODE_LEFT_BRACKET
-            "bracketright", "Bracketright", "Bracket_R" -> android.view.KeyEvent.KEYCODE_RIGHT_BRACKET
-            "braceright", "Braceright" -> android.view.KeyEvent.KEYCODE_RIGHT_BRACKET
-            "backslash", "Backslash" -> android.view.KeyEvent.KEYCODE_BACKSLASH
-            "bar", "Bar" -> android.view.KeyEvent.KEYCODE_BACKSLASH
-            "semicolon", "Semicolon" -> android.view.KeyEvent.KEYCODE_SEMICOLON
-            "colon", "Colon" -> android.view.KeyEvent.KEYCODE_SEMICOLON
-            "apostrophe", "Apostrophe" -> android.view.KeyEvent.KEYCODE_APOSTROPHE
-            "quotedbl", "Quotedbl" -> android.view.KeyEvent.KEYCODE_APOSTROPHE
-            "comma", "Comma", "less", "Less", "Separator" -> android.view.KeyEvent.KEYCODE_COMMA
-            "period", "Period", "greater", "Greater" -> android.view.KeyEvent.KEYCODE_PERIOD
-            "slash", "Slash", "question", "Question", "Divide" -> android.view.KeyEvent.KEYCODE_SLASH
-            "grave", "Grave" -> android.view.KeyEvent.KEYCODE_GRAVE
+            "minus", "Minus", "-" -> android.view.KeyEvent.KEYCODE_MINUS
+            "underscore", "Underscore", "_" -> android.view.KeyEvent.KEYCODE_MINUS
+            "equal", "Equal", "=" -> android.view.KeyEvent.KEYCODE_EQUALS
+            "plus", "Plus", "Add", "+" -> android.view.KeyEvent.KEYCODE_EQUALS
+            "bracketleft", "Bracketleft", "Bracket_L", "[" -> android.view.KeyEvent.KEYCODE_LEFT_BRACKET
+            "braceleft", "Braceleft", "{" -> android.view.KeyEvent.KEYCODE_LEFT_BRACKET
+            "bracketright", "Bracketright", "Bracket_R", "]" -> android.view.KeyEvent.KEYCODE_RIGHT_BRACKET
+            "braceright", "Braceright", "}" -> android.view.KeyEvent.KEYCODE_RIGHT_BRACKET
+            "backslash", "Backslash", "\\" -> android.view.KeyEvent.KEYCODE_BACKSLASH
+            "bar", "Bar", "|" -> android.view.KeyEvent.KEYCODE_BACKSLASH
+            "semicolon", "Semicolon", ";" -> android.view.KeyEvent.KEYCODE_SEMICOLON
+            "colon", "Colon", ":" -> android.view.KeyEvent.KEYCODE_SEMICOLON
+            "apostrophe", "Apostrophe", "'" -> android.view.KeyEvent.KEYCODE_APOSTROPHE
+            "quotedbl", "Quotedbl", "\"" -> android.view.KeyEvent.KEYCODE_APOSTROPHE
+            "comma", "Comma", "less", "Less", "Separator", ",", "<" -> android.view.KeyEvent.KEYCODE_COMMA
+            "period", "Period", "greater", "Greater", ".", ">" -> android.view.KeyEvent.KEYCODE_PERIOD
+            "slash", "Slash", "question", "Question", "Divide", "/", "?" -> android.view.KeyEvent.KEYCODE_SLASH
+            "grave", "Grave", "`" -> android.view.KeyEvent.KEYCODE_GRAVE
             // KEYCODE_GRAVE + Shift can produce '~', so map asciitilde aliases here too.
-            "asciitilde", "Asciitilde", "tilde", "Tilde" -> android.view.KeyEvent.KEYCODE_GRAVE
+            "asciitilde", "Asciitilde", "tilde", "Tilde", "~" -> android.view.KeyEvent.KEYCODE_GRAVE
             // Special keys
             "Print" -> android.view.KeyEvent.KEYCODE_SYSRQ
             "Menu" -> android.view.KeyEvent.KEYCODE_MENU
@@ -3584,7 +3953,9 @@ abstract class BaseKeyboard(
             "exclam", "at", "numbersign", "dollar", "percent",
             "asciicircum", "ampersand", "asterisk", "multiply", "parenleft", "parenright",
             "add",
-            "asciitilde", "tilde" -> true
+            "asciitilde", "tilde",
+            "_", "+", "{", "}", "|", ":", "\"", "<", ">", "?",
+            "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "~" -> true
             else -> false
         }
     }
@@ -3661,6 +4032,15 @@ abstract class BaseKeyboard(
         }
     }
 
+    private fun dispatchMacroKeyAction(action: KeyAction) {
+        dispatchingMacroKeyAction = true
+        try {
+            onAction(action)
+        } finally {
+            dispatchingMacroKeyAction = false
+        }
+    }
+
     private fun sendFcitxKeyDown(code: String, macro: MacroContext): MacroInputController.Press {
         val press = macro.execution.press(KeyRef.Fcitx(code))
         val key = resolveMacroKey(code)
@@ -3677,10 +4057,10 @@ abstract class BaseKeyboard(
             send(key.keyCode, key.scanCode)
         } else {
             press.send(
-                down = { onAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = false)) },
+                down = { dispatchMacroKeyAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = false)) },
                 up = {
                     if (macro.execution.isCurrent) {
-                        onAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = true))
+                        dispatchMacroKeyAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = true))
                     }
                 }
             )
@@ -3696,7 +4076,7 @@ abstract class BaseKeyboard(
             if (service != null && key.keyCode >= 0) {
                 service.sendSimulatedKeyEvent(key.keyCode, key.scanCode, KeyEvent.ACTION_UP, fromMacro = true)
                 if (key.shift) service.sendSimulatedKeyEvent(shiftKeyCode, shiftScanCode, KeyEvent.ACTION_UP, fromMacro = true)
-            } else onAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = true))
+            } else dispatchMacroKeyAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = true))
         }
     }
 
@@ -3896,7 +4276,7 @@ class AuxBarAdapter(
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
         val ctx = parent.context
-        radius = ctx.dp(ThemeManager.prefs.keyRadius.getValue().toFloat())
+        radius = ctx.dp(ThemeManager.prefs.auxBarRadius.getValue().toFloat())
         val isHorizontal = position == AuxBarPosition.Top || position == AuxBarPosition.Bottom
         val view = CustomGestureView(ctx).apply {
             val extraHPad = if (isHorizontal) ctx.dp(12) else 0
@@ -4253,5 +4633,78 @@ class AuxBarKeyAdapter(
 
     init {
         setHasStableIds(true)
+    }
+}
+
+/**
+ * 在 RecyclerView 最右边缘绘制细滚动条：内容未超出可视区时不绘制；仅滚动时显示，
+ * 停止后短暂停留再淡出。半透明，尽量不遮挡按钮文字。
+ */
+private class EdgeScrollBarDecoration(
+    private val rv: RecyclerView,
+    private val widthPx: Int,
+    private val marginPx: Int,
+    private val endInsetPx: Int
+) : RecyclerView.ItemDecoration() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF808080.toInt()
+    }
+    private val rect = android.graphics.RectF()
+    private var alphaFraction = 0f
+    private var fadeAnimator: android.animation.ValueAnimator? = null
+    private val fadeOut = Runnable {
+        fadeAnimator?.cancel()
+        fadeAnimator = android.animation.ValueAnimator.ofFloat(alphaFraction, 0f).apply {
+            duration = 250
+            addUpdateListener {
+                alphaFraction = it.animatedValue as Float
+                rv.invalidate()
+            }
+            start()
+        }
+    }
+
+    init {
+        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy == 0) return
+                fadeAnimator?.cancel()
+                recyclerView.removeCallbacks(fadeOut)
+                alphaFraction = 1f
+                recyclerView.invalidate()
+                recyclerView.postDelayed(fadeOut, 800)
+            }
+        })
+        rv.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                fadeAnimator?.cancel()
+                v.removeCallbacks(fadeOut)
+                alphaFraction = 0f
+            }
+        })
+    }
+
+    override fun onDrawOver(
+        c: android.graphics.Canvas,
+        parent: RecyclerView,
+        state: RecyclerView.State
+    ) {
+        if (alphaFraction <= 0f) return
+        val range = parent.computeVerticalScrollRange()
+        val extent = parent.computeVerticalScrollExtent()
+        if (range <= extent || extent <= 0) return
+        val offset = parent.computeVerticalScrollOffset()
+        val trackTop = endInsetPx.toFloat()
+        val trackH = (parent.height - 2 * endInsetPx).toFloat()
+        if (trackH <= 0f) return
+        val thumbH = (trackH * extent / range)
+            .coerceIn(minOf(widthPx * 4f, trackH), trackH)
+        val maxOffset = (range - extent).coerceAtLeast(1)
+        val top = trackTop + (trackH - thumbH) * offset / maxOffset
+        val right = (parent.width - marginPx).toFloat()
+        paint.alpha = (0x50 * alphaFraction).toInt()
+        rect.set(right - widthPx, top, right, top + thumbH)
+        c.drawRoundRect(rect, widthPx / 2f, widthPx / 2f, paint)
     }
 }

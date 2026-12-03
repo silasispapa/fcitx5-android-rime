@@ -148,6 +148,7 @@ object LayoutJsonUtils {
 
     private val KEY_FIELD_ORDER = listOf(
         "type",
+        "modifier",
         "main",
         "alt",
         "displayText",
@@ -180,7 +181,12 @@ object LayoutJsonUtils {
         "backgroundColor",
         "backgroundColorMonet",
         "shadowColor",
-        "shadowColorMonet"
+        "shadowColorMonet",
+        // 粘滞修饰键点亮态的键面颜色（见 `KeyDef.Appearance.activeBackgroundColor`）。
+        "activeBackgroundColor",
+        "activeBackgroundColorMonet",
+        "activeTextColor",
+        "activeTextColorMonet"
     )
 
     fun toLayerSubModeLabel(childName: String): String = "$LAYER_SUBMODE_PREFIX$childName"
@@ -406,6 +412,7 @@ object LayoutJsonUtils {
         } else null
         return KeyJson(
             type = type,
+            modifier = (obj["modifier"] as? JsonPrimitive)?.contentOrNull,
             // contentOrNull, not content: JsonNull.content is the literal string "null",
             // which would otherwise be rendered and committed as text on the key.
             main = obj["main"]?.jsonPrimitive?.contentOrNull,
@@ -432,6 +439,10 @@ object LayoutJsonUtils {
             backgroundColorMonet = obj["backgroundColorMonet"]?.jsonPrimitive?.contentOrNull,
             shadowColor = parseOptionalInt(obj["shadowColor"]),
             shadowColorMonet = obj["shadowColorMonet"]?.jsonPrimitive?.contentOrNull,
+            activeBackgroundColor = parseOptionalInt(obj["activeBackgroundColor"]),
+            activeBackgroundColorMonet = obj["activeBackgroundColorMonet"]?.jsonPrimitive?.contentOrNull,
+            activeTextColor = parseOptionalInt(obj["activeTextColor"]),
+            activeTextColorMonet = obj["activeTextColorMonet"]?.jsonPrimitive?.contentOrNull,
             tap = obj["tap"]?.jsonObject?.let { parseMacroAction(it) },
             swipeUp = obj["swipeUp"]?.jsonObject?.let { parseMacroAction(it) },
             swipeDown = obj["swipeDown"]?.jsonObject?.let { parseMacroAction(it) },
@@ -895,6 +906,7 @@ object LayoutJsonUtils {
      */
     data class KeyJson(
         val type: String,
+        val modifier: String? = null,
         val main: String? = null,
         val alt: String? = null,
         val displayText: JsonElement? = null,  // AlphabetKey 和 MacroKey 共用
@@ -915,6 +927,11 @@ object LayoutJsonUtils {
         val backgroundColorMonet: String? = null,
         val shadowColor: Int? = null,
         val shadowColorMonet: String? = null,
+        /** 粘滞修饰键点亮时的键面颜色；null 表示沿用主题的 genericActive* 配色。 */
+        val activeBackgroundColor: Int? = null,
+        val activeBackgroundColorMonet: String? = null,
+        val activeTextColor: Int? = null,
+        val activeTextColorMonet: String? = null,
         val tap: MacroAction? = null,  // MacroKey 使用
         val swipeUp: MacroAction? = null,
          val swipeDown: MacroAction? = null,
@@ -971,6 +988,10 @@ object LayoutJsonUtils {
                 json, null, keyDef.swipeUpLabel, keyDef.swipeDownLabel, keyDef.swipe,
                 keyDef.swipeUp, keyDef.swipeDown
             )
+            is StickyModifierKey -> putDirectionalSwipeFields(
+                json, null, keyDef.swipeUpLabel, keyDef.swipeDownLabel, null,
+                keyDef.swipeUp, keyDef.swipeDown
+            )
             else -> Unit
         }
     }
@@ -1017,6 +1038,7 @@ object LayoutJsonUtils {
             is NumPadKey -> "NumPadKey"
             is MiniSpaceKey -> "MiniSpaceKey"
             is PlaceholderKey -> "PlaceholderKey"
+            is StickyModifierKey -> "StickyModifierKey"
             else -> "SpaceKey"
         }
 
@@ -1030,6 +1052,10 @@ object LayoutJsonUtils {
         appearance.backgroundColorMonet?.let { json["backgroundColorMonet"] = it }
         appearance.shadowColor?.let { json["shadowColor"] = it }
         appearance.shadowColorMonet?.let { json["shadowColorMonet"] = it }
+        appearance.activeBackgroundColor?.let { json["activeBackgroundColor"] = it }
+        appearance.activeBackgroundColorMonet?.let { json["activeBackgroundColorMonet"] = it }
+        appearance.activeTextColor?.let { json["activeTextColor"] = it }
+        appearance.activeTextColorMonet?.let { json["activeTextColorMonet"] = it }
 
         when (keyDef) {
             is AlphabetKey -> {
@@ -1093,6 +1119,14 @@ object LayoutJsonUtils {
                 // 只在"与默认相反"时写：占位键默认透明，写 false 的唯一理由是用户开了
                 // 自定义颜色、需要一块真实底色（见 KeyJson.transparent 的说明）。
                 if (!appearance.transparentBackground) json["transparent"] = false
+            }
+            is StickyModifierKey -> {
+                json["modifier"] = keyDef.modifier.jsonName
+                keyDef.label.takeIf { it.isNotEmpty() && it != keyDef.modifier.defaultLabel }
+                    ?.let { json["label"] = it }
+                json["weight"] = appearance.percentWidth.takeIf { it != 0.1f }
+                putDirectionalSwipeFieldsForKey(json, keyDef)
+                keyDef.longPress?.let { json["longPress"] = macroActionToJson(it) }
             }
             is MacroKey -> {
                 json["label"] = keyDef.label
@@ -1417,6 +1451,31 @@ object LayoutJsonUtils {
                 shadowColor = key.shadowColor,
                 shadowColorMonet = key.shadowColorMonet
             )
+            "StickyModifierKey" -> {
+                val modifier = StickyModifier.fromJson(key.modifier) ?: run {
+                    Log.w(TAG, "Skipping StickyModifierKey with invalid 'modifier': " + key.modifier)
+                    return null
+                }
+                StickyModifierKey(
+                    modifier = modifier,
+                    label = key.label?.takeIf { it.isNotEmpty() } ?: modifier.defaultLabel,
+                    swipeUpLabel = directionalUpLabel,
+                    swipeDownLabel = directionalDownLabel,
+                    swipeUp = directionalUpMacro,
+                    swipeDown = directionalDownMacro,
+                    longPress = key.longPress,
+                    percentWidth = key.weight ?: 0.1f,
+                    variant = KeyDef.Appearance.Variant.Alternative,
+                    textColor = key.textColor,
+                    textColorMonet = key.textColorMonet,
+                    altTextColor = key.altTextColor,
+                    altTextColorMonet = key.altTextColorMonet,
+                    backgroundColor = key.backgroundColor,
+                    backgroundColorMonet = key.backgroundColorMonet,
+                    shadowColor = key.shadowColor,
+                    shadowColorMonet = key.shadowColorMonet
+                )
+            }
             "MacroKey" -> {
                 // A MacroKey without a tap action cannot do anything. Skip the key instead of
                 // throwing: the throw used to propagate out of BaseKeyboard.init and crash the
@@ -1462,6 +1521,10 @@ object LayoutJsonUtils {
             else -> SpaceKey() // Fallback
         }
         keyDef.rowHeightPercent = key.rowHeightPercent?.takeIf { it in 1f..100f }
+        keyDef.appearance.activeBackgroundColor = key.activeBackgroundColor
+        keyDef.appearance.activeBackgroundColorMonet = key.activeBackgroundColorMonet
+        keyDef.appearance.activeTextColor = key.activeTextColor
+        keyDef.appearance.activeTextColorMonet = key.activeTextColorMonet
         // 分界标记只在显式设置时写入：绝大多数键没有它，把 false 也写出去会让每个
         // 布局文件平白多出一整片 `"splitAfter": false`，QR 分享的载荷也跟着膨胀。
         if (key.splitAfter == true) keyDef.splitAfter = true
@@ -1525,6 +1588,11 @@ object LayoutJsonUtils {
                     "position" to JsonPrimitive(posStr),
                     "size_percent" to JsonPrimitive(config.sizePercent)
                 )
+                // 仅在偏离默认值时写入，未使用新选项的布局导出结果保持不变。
+                if (config.tabVisibleCount != AuxBarConfig.DEFAULT_TAB_VISIBLE_COUNT) {
+                    auxBarObj["tab_visible_count"] = JsonPrimitive(config.tabVisibleCount)
+                }
+                if (config.pinLastKey) auxBarObj["pin_last_key"] = JsonPrimitive(true)
                 layoutAuxBarKeys[overrideKey]?.takeIf { it.isNotEmpty() }?.let { keys ->
                     auxBarObj["keys"] = JsonArray(keys.map { keyMap ->
                         JsonObject(

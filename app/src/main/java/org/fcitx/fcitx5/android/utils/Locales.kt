@@ -5,9 +5,34 @@
 package org.fcitx.fcitx5.android.utils
 
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.os.Build
+import android.view.View
+import androidx.core.os.ConfigurationCompat
+import java.util.Locale
 
 object Locales {
+
+    /** 界面、符号目录和插件宿主统一使用应用默认资源的简体中文。 */
+    val uiLocale: Locale = Locale.SIMPLIFIED_CHINESE
+    val uiLanguageTag: String = uiLocale.toLanguageTag()
+
+    fun uiConfiguration(configuration: Configuration): Configuration = Configuration(configuration).apply {
+        setLocale(uiLocale)
+    }
+
+    /** 就地固定资源语言，保留当前窗口配置和 Direct Boot 存储上下文。 */
+    fun pinSimplifiedChinese(resources: Resources) {
+        val configuration = resources.configuration
+        val locales = ConfigurationCompat.getLocales(configuration)
+        if (locales.size() == 1 && locales[0] == uiLocale &&
+            configuration.layoutDirection == View.LAYOUT_DIRECTION_LTR
+        ) {
+            return
+        }
+        @Suppress("DEPRECATION")
+        resources.updateConfiguration(uiConfiguration(configuration), null)
+    }
 
     lateinit var fcitxLocale: String
         private set
