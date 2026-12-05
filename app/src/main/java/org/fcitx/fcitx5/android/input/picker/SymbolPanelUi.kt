@@ -99,9 +99,7 @@ class SymbolPanelUi(
         const val TAB_PADDING_H_DP = 12
 
         const val GRID_ITEM_HEIGHT_DP = 40
-
-        /** 网格左右滑动切换分组的最小横向位移。 */
-        const val SWIPE_THRESHOLD_DP = 32
+        const val GROUP_SWIPE_THRESHOLD_DP = 32
         const val SWAN_ITEM_HEIGHT_DP = 44
         const val SWAN_ACTION_WIDTH_DP = 48
         const val SWAN_ACTION_HEIGHT_DP = 44
@@ -290,8 +288,7 @@ class SymbolPanelUi(
             keyView.mainText.setFontTypeFace("key_main_font")
             keyView.setOnClickListener { pick() }
             if (!popups) return
-            // 面板靠滚动翻页，不用滑动切页手势；但长按弹出的浮层要靠 Move/Up 驱动，
-            // 接线方式与标准键盘的 KeyDef.Popup.Keyboard 分支一致。
+            // 网格处理滚动和分组切换。按键的 Move/Up 用于长按浮层选中，沿用普通键盘的接线。
             keyView.swipeEnabled = true
             keyView.onGestureListener = OnGestureListener { view, event ->
                 view as KeyView
@@ -559,54 +556,57 @@ class SymbolPanelUi(
             adapter = items
             itemAnimator = null
             overScrollMode = View.OVER_SCROLL_NEVER
-            if (items === gridAdapter) addOnItemTouchListener(GroupSwipeListener())
+            if (items === gridAdapter &&
+                (style == SymbolPanelStyle.BottomBar || style == SymbolPanelStyle.Swan)
+            ) {
+                addOnItemTouchListener(GroupSwipeListener())
+            }
         }
     }
 
-    /**
-     * 网格上左右滑动切换分组：左滑下一组，右滑上一组，两端不循环。
-     *
-     * 横向位移明显大于纵向时才拦截，拦截后格子收到 CANCEL，不会误上屏；
-     * 纵向滚动已开始或长按已触发（如肤色弹窗）时本次触摸不再参与。
-     */
+    /** Take over a horizontal swipe before a key can commit, leaving vertical scrolls and holds intact. */
     private inner class GroupSwipeListener : RecyclerView.SimpleOnItemTouchListener() {
-        private val threshold = ctx.dp(SWIPE_THRESHOLD_DP)
+        private val threshold = ctx.dp(GROUP_SWIPE_THRESHOLD_DP)
         private var downX = 0f
         private var downY = 0f
-        private var downTime = 0L
         private var tracking = false
 
-        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-            when (e.actionMasked) {
+        private fun isHorizontalSwipe(event: MotionEvent): Boolean {
+            val horizontal = abs(event.x - downX)
+            return horizontal >= threshold && horizontal > 2 * abs(event.y - downY)
+        }
+
+        override fun onInterceptTouchEvent(rv: RecyclerView, event: MotionEvent): Boolean {
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.x
-                    downY = e.y
-                    downTime = e.eventTime
-                    tracking = true
+                    downX = event.x
+                    downY = event.y
+                    tracking = rv.scrollState == RecyclerView.SCROLL_STATE_IDLE
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (!tracking) return false
                     if (rv.scrollState != RecyclerView.SCROLL_STATE_IDLE ||
-                        e.eventTime - downTime >= longPressDelay.getValue()
+                        event.eventTime - event.downTime >= longPressDelay.getValue()
                     ) {
                         tracking = false
-                        return false
                     }
-                    val dx = abs(e.x - downX)
-                    return dx >= threshold && dx > 2 * abs(e.y - downY)
+                    return tracking && isHorizontalSwipe(event)
                 }
                 else -> tracking = false
             }
             return false
         }
 
-        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {
-            if (e.actionMasked != MotionEvent.ACTION_UP) return
-            tracking = false
-            val dx = e.x - downX
-            if (abs(dx) < threshold) return
-            val target = selectedIndex + if (dx < 0) 1 else -1
-            if (target in groups.indices) selectGroup(target)
+        override fun onTouchEvent(rv: RecyclerView, event: MotionEvent) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    if (tracking && event.flags and MotionEvent.FLAG_CANCELED == 0 && isHorizontalSwipe(event)) {
+                        selectGroup(selectedIndex + if (event.x < downX) 1 else -1)
+                    }
+                    tracking = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> tracking = false
+            }
         }
     }
 

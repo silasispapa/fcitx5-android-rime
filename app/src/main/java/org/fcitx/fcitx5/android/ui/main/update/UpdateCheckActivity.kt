@@ -646,10 +646,13 @@ class UpdateCheckActivity : SettingsUiActivity() {
         val matched = UpdateAbiFilter.filter(all, Build.SUPPORTED_ABIS.toList()) { it.asset.name }
         val hidden = all.size - matched.size
         showAllAssetsButton.visibility = if (hidden > 0) View.VISIBLE else View.GONE
-        showAllAssetsButton.text = if (showAllAssets) {
-            getString(R.string.update_show_matching_assets)
-        } else {
-            getString(R.string.update_show_all_assets, hidden)
+        if (hidden > 0) {
+            val label = if (showAllAssets) {
+                getString(R.string.update_show_matching_assets)
+            } else {
+                getString(R.string.update_show_all_assets, hidden)
+            }
+            if (!TextUtils.equals(showAllAssetsButton.text, label)) showAllAssetsButton.text = label
         }
         adapter.submitList(if (showAllAssets) all else matched)
     }

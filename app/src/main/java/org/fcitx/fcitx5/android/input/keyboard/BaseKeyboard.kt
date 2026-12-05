@@ -4,6 +4,7 @@
  */
 package org.fcitx.fcitx5.android.input.keyboard
 
+import android.annotation.SuppressLint
 import android.os.Build
 
 import android.content.Context
@@ -20,6 +21,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
+import android.text.TextUtils
 import android.util.SparseIntArray
 import android.view.Gravity
 import android.view.KeyEvent
@@ -99,6 +101,7 @@ import splitties.views.gravityCenter
 import timber.log.Timber
 import java.util.WeakHashMap
 import kotlin.math.absoluteValue
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -294,6 +297,39 @@ abstract class BaseKeyboard(
         }
     }
 
+    private fun moveSpaceCursor(view: View, event: CustomGestureView.Event): Boolean {
+        // A drag may return to zero net steps after moving the cursor in both directions.
+        if (event.releaseStep && event.consumed) return false
+        val countX = event.countX
+        val countY = event.countY
+        var horizontalSteps = countX.absoluteValue
+        // 关闭上下移光标时只吞掉纵向位移
+        var verticalSteps = if (spaceSwipeVerticalCursor.getValue()) countY.absoluteValue else 0
+        if (horizontalSteps == 0 && verticalSteps == 0) return false
+
+        val horizontal = KeyAction.SymAction(
+            KeySym(if (countX > 0) FcitxKeyMapping.FcitxKey_Right else FcitxKeyMapping.FcitxKey_Left),
+            KeyStates.Virtual
+        )
+        val vertical = KeyAction.SymAction(
+            KeySym(if (countY > 0) FcitxKeyMapping.FcitxKey_Down else FcitxKeyMapping.FcitxKey_Up),
+            KeyStates.Virtual
+        )
+        // With both axes active, drain the larger remaining movement first, as on the cursor pad.
+        while (horizontalSteps > 0 || verticalSteps > 0) {
+            val action = if (horizontalSteps >= verticalSteps) {
+                horizontalSteps--
+                horizontal
+            } else {
+                verticalSteps--
+                vertical
+            }
+            onAction(action)
+            if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
+        }
+        return true
+    }
+
     /**
      * 登记/更新一个空格键条目。
      *
@@ -389,8 +425,7 @@ abstract class BaseKeyboard(
 
     // 退格键"上滑清空"：长按进入连删后弹出提示条，手指滑进提示条区域即清空正文。
     private var backspaceClearPopup: PopupWindow? = null
-    private var backspaceClearPopupWidth = 0
-    private var backspaceClearPopupLeft = 0
+    private var backspaceClearPopupOffset = 0
     private var backspaceClearTriggered = false
 
     private val selectionSwipeThreshold = dp(10f)
@@ -1999,8 +2034,6 @@ abstract class BaseKeyboard(
                 swipeEnabled = spaceSwipeEnabledFor(swipeAction)
                 swipeRepeatEnabled = true
                 applySpaceSwipeThresholds(this)
-                // Track the locked swipe direction to avoid conflicting gestures
-                var swipeDirectionLocked: SwipeAxis? = null
                 onGestureListener = OnGestureListener { view, event ->
                     // 每次事件都重读开关：设置里切换后无需重建键盘即可生效，且复用的
                     // 缓存行也不会拿着旧模式的判断继续跑。
@@ -2013,64 +2046,16 @@ abstract class BaseKeyboard(
                                 // 才能看到真实的 totalX/totalY。
                                 false
                             } else {
-                                val countX = event.countX
-                                val countY = event.countY
-
-                                // Lock direction on first swipe
-                                if (swipeDirectionLocked == null && (countX != 0 || countY != 0)) {
-                                    swipeDirectionLocked = if (kotlin.math.abs(countX) >= kotlin.math.abs(countY)) {
-                                        SwipeAxis.X
-                                    } else {
-                                        SwipeAxis.Y
-                                    }
-                                }
-
-                                val handled = when (swipeDirectionLocked) {
-                                    SwipeAxis.X -> {
-                                        if (countX != 0) {
-                                            val sym =
-                                                if (countX > 0) FcitxKeyMapping.FcitxKey_Right else FcitxKeyMapping.FcitxKey_Left
-                                            val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
-                                            repeat(countX.absoluteValue) {
-                                                onAction(action)
-                                                if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    SwipeAxis.Y -> {
-                                        // 关闭上下移光标时只吞掉纵向划动，抬手时按一次点击处理
-                                        if (countY != 0 && !spaceSwipeVerticalCursor.getValue()) {
-                                            true
-                                        } else if (countY != 0) {
-                                            val sym =
-                                                if (countY > 0) FcitxKeyMapping.FcitxKey_Down else FcitxKeyMapping.FcitxKey_Up
-                                            val action = KeyAction.SymAction(KeySym(sym), KeyStates.Virtual)
-                                            repeat(countY.absoluteValue) {
-                                                onAction(action)
-                                                if (hapticOnRepeat) InputFeedbacks.hapticFeedback(view)
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    null -> false
-                                }
-                                handled
+                                moveSpaceCursor(view, event)
                             }
                         }
                         GestureType.Up -> {
-                            val lockedAxis = swipeDirectionLocked
-                            // Reset direction lock on finger up
-                            swipeDirectionLocked = null
                             onAction(KeyAction.VoiceInputHoldEnd)
                             // 快打时手指离键常带出一点上下拖动：不移光标时当作点按空格，
                             // 返回 true 让本次不再重复触发点击
-                            if (cursorMode && lockedAxis == SwipeAxis.Y &&
-                                !spaceSwipeVerticalCursor.getValue()
+                            if (cursorMode && !event.consumed &&
+                                !spaceSwipeVerticalCursor.getValue() &&
+                                event.totalY.absoluteValue > event.totalX.absoluteValue
                             ) {
                                 view.performClick()
                                 return@OnGestureListener true
@@ -2191,7 +2176,7 @@ abstract class BaseKeyboard(
                     showBackspaceClearPopup(v)
                 }
                 this.onRepeatMoveListener = { v, x, y ->
-                    if (!backspaceClearTriggered && checkBackspaceClearPopupHit(v, x, y)) {
+                    if (!backspaceClearTriggered && checkBackspaceClearPopupHit(x, y)) {
                         backspaceClearTriggered = true
                         InputFeedbacks.hapticFeedback(v, true)
                         if (composing) {
@@ -3504,6 +3489,7 @@ abstract class BaseKeyboard(
         if (service != null && editor == null) return
         val listener = keyActionListener
         val controller = service?.macroInput ?: previewMacroInput
+        val isStandaloneFcitxTap = macroAction.singleFcitxTapCode() != null
         findViewTreeLifecycleOwner()?.lifecycleScope?.launch {
             val execution = controller.begin(coroutineContext.job) {
                 editor?.isCurrent() ?: (isAttachedToWindow && keyActionListener === listener)
@@ -3550,7 +3536,7 @@ abstract class BaseKeyboard(
                                 when (keyRef) {
                                     is KeyRef.Fcitx -> {
                                         Timber.v("executeMacro: Tap Fcitx key=%s", keyRef.code)
-                                        sendFcitxKeyTap(keyRef.code, macro)
+                                        sendFcitxKeyTap(keyRef.code, macro, allowVirtualDigit = isStandaloneFcitxTap)
                                     }
                                     is KeyRef.Android -> sendAndroidKeyTap(keyRef.code, macro)
                                 }
@@ -3708,12 +3694,14 @@ abstract class BaseKeyboard(
      * 由退格键长按进入连删（[CustomGestureView.onRepeatStartListener]）时调用，
      * 提示条显示在退格键正上方，手指滑进其区域即触发清空。
      */
+    @SuppressLint("RtlHardcoded")
     private fun showBackspaceClearPopup(anchorView: View) {
         dismissBackspaceClearPopup()
         backspaceClearTriggered = false
-        val popupHeight = dp(40)
+        if (width <= 0 || anchorView.width <= 0) return
         val textView = TextView(context).apply {
             maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             // 合成中上滑只清编码区（发 Escape），提示条显示 "Esc"；非合成时清空整个
             // 输入框，沿用原"上滑清空"文案。
             text = if (composing) "Esc" else context.getString(R.string.backspace_swipe_to_clear)
@@ -3726,24 +3714,30 @@ abstract class BaseKeyboard(
             }
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        // 文案较长（如英文）时按单行文字宽度加宽，避免换行后被固定高度裁掉。
-        val textWidth = textView.paint.measureText(textView.text.toString()).toInt() +
-            textView.paddingLeft + textView.paddingRight + dp(4)
-        val popupWidth = maxOf(anchorView.width * 2, textWidth)
-        backspaceClearPopupWidth = popupWidth
+        val textWidth = ceil(textView.paint.measureText(textView.text.toString())).toInt() +
+            textView.paddingLeft + textView.paddingRight
+        val popupWidth = maxOf(anchorView.width * 2, textWidth).coerceAtMost(width)
+        textView.measure(
+            View.MeasureSpec.makeMeasureSpec(popupWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val popupHeight = maxOf(dp(40), textView.measuredHeight)
+        val location = IntArray(2)
+        anchorView.getLocationInWindow(location)
+        val keyX = location[0]
+        getLocationInWindow(location)
+        val anchorLeft = keyX - location[0]
+        val centeredLeft = anchorLeft + (anchorView.width - popupWidth) / 2
+        val xOffset = centeredLeft.coerceIn(0, width - popupWidth) - anchorLeft
         val popup = PopupWindow(textView, popupWidth, popupHeight, false).apply {
             isTouchable = false
             isOutsideTouchable = false
             animationStyle = 0
         }
-        // 以键中心居中，但限制在键盘范围内，避免靠边时被系统推移而与命中区域错位。
-        val anchorLeft = IntArray(2).also { anchorView.getLocationInWindow(it) }[0] -
-            IntArray(2).also { getLocationInWindow(it) }[0]
-        val centered = -(popupWidth - anchorView.width) / 2
-        val xOffset = centered.coerceIn(-anchorLeft, maxOf(-anchorLeft, width - anchorLeft - popupWidth))
-        backspaceClearPopupLeft = xOffset
         val yOffset = -(popupHeight + anchorView.height)
-        popup.showAsDropDown(anchorView, xOffset, yOffset)
+        // The horizontal offset is expressed in physical coordinates.
+        popup.showAsDropDown(anchorView, xOffset, yOffset, Gravity.LEFT)
+        backspaceClearPopupOffset = xOffset
         backspaceClearPopup = popup
     }
 
@@ -3755,16 +3749,12 @@ abstract class BaseKeyboard(
     /**
      * 手指是否落在提示条区域内。
      *
-     * 坐标是相对退格键的：横向范围与弹出时实际使用的偏移和宽度一致，纵向位于键上方
-     * 一个提示条高度的范围内。
+     * 坐标相对退格键，沿用弹窗的横向位置和尺寸。
      */
-    private fun checkBackspaceClearPopupHit(anchorView: View, touchX: Float, touchY: Float): Boolean {
-        backspaceClearPopup ?: return false
-        val popupWidth = backspaceClearPopupWidth
-        val popupHeight = dp(40)
-        val popupLeft = backspaceClearPopupLeft.toFloat()
-        val popupRight = popupLeft + popupWidth
-        return touchX in popupLeft..popupRight && touchY in -(popupHeight.toFloat())..0f
+    private fun checkBackspaceClearPopupHit(touchX: Float, touchY: Float): Boolean {
+        val popup = backspaceClearPopup ?: return false
+        val left = backspaceClearPopupOffset.toFloat()
+        return touchX in left..(left + popup.width) && touchY in -popup.height.toFloat()..0f
     }
 
     /**
@@ -4047,8 +4037,8 @@ abstract class BaseKeyboard(
             if (shift) KeyStates(KeyState.Virtual, KeyState.Shift) else KeyStates.Empty)
     }
 
-    private suspend fun sendFcitxKeyTap(code: String, macro: MacroContext) {
-        val press = sendFcitxKeyDown(code, macro)
+    private suspend fun sendFcitxKeyTap(code: String, macro: MacroContext, allowVirtualDigit: Boolean = false) {
+        val press = sendFcitxKeyDown(code, macro, allowVirtualDigit)
         try {
             // Keep the existing physical down/up interval, including standalone modifiers.
             delay(50L)
@@ -4066,20 +4056,22 @@ abstract class BaseKeyboard(
         }
     }
 
-    private fun sendFcitxKeyDown(code: String, macro: MacroContext): MacroInputController.Press {
+    private fun sendFcitxKeyDown(code: String, macro: MacroContext, allowVirtualDigit: Boolean = false): MacroInputController.Press {
         val press = macro.execution.press(KeyRef.Fcitx(code))
         val key = resolveMacroKey(code)
         val service = macro.service
         val editor = macro.editor
         if (service != null && editor != null && key.keyCode >= 0) {
-            fun send(keyCode: Int, scanCode: Int) {
+            // Capture the mode once for both halves; modifiers or focus can change before UP.
+            val virtualDigit = allowVirtualDigit && !key.shift && service.useVirtualNumpadDigitForMacroTap(key.keyCode)
+            fun send(keyCode: Int, scanCode: Int, virtualMacroKey: Boolean = false) {
                 press.send(
-                    down = { service.sendSimulatedKeyEvent(keyCode, scanCode, KeyEvent.ACTION_DOWN, fromMacro = true) },
-                    up = { cancelled -> service.releaseMacroKey(keyCode, scanCode, editor, cancelled) }
+                    down = { service.sendSimulatedKeyEvent(keyCode, scanCode, KeyEvent.ACTION_DOWN, fromMacro = true, virtualMacroKey = virtualMacroKey) },
+                    up = { cancelled -> service.releaseMacroKey(keyCode, scanCode, editor, cancelled, virtualMacroKey) }
                 )
             }
             if (key.shift) send(shiftKeyCode, shiftScanCode)
-            send(key.keyCode, key.scanCode)
+            send(key.keyCode, key.scanCode, virtualDigit)
         } else {
             press.send(
                 down = { dispatchMacroKeyAction(KeyAction.FcitxKeyAction(key.action, key.scanCode, key.states, up = false)) },

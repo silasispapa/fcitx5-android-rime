@@ -1411,5 +1411,6 @@
     <string name="clipboard_extract_url">从复制的文字中提取网址</string>
     <string name="clipboard_extract_email">从复制的文字中提取电邮地址</string>
     <string name="clipboard_extract_summary">每项另存为一条剪贴板记录</string>
-    <string name="clipboard_category_bar_toggle">显示/隐藏分类</string>
+    <string name="clipboard_category_bar_expand">展开剪贴板分类栏</string>
+    <string name="clipboard_category_bar_collapse">收起剪贴板分类栏</string>
 </resources>
