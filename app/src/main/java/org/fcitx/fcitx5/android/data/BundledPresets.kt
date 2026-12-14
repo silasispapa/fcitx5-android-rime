@@ -12,10 +12,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.data.theme.ThemeFilesManager
 import org.fcitx.fcitx5.android.input.config.UserConfigFiles
 import org.fcitx.fcitx5.android.utils.appContext
 import timber.log.Timber
 import java.io.File
+import java.util.zip.ZipInputStream
 
 /**
  * 内置资源（键盘布局 / 主题 / 图标主题 / 弹出定义）安装器。
@@ -84,9 +86,11 @@ object BundledPresets {
         "bundled/keyboard_layouts/TextKeyboardLayout.Sandy-数字行26+万象九键.json" to setOf(36265),
         "bundled/icon_themes/谷歌.json" to setOf(68073),
         // 成套主题：保留既有登记、HEAD 资源及本轮已安装旧包的字节数。
-        "bundled/icon_themes/水彩.json" to setOf(183743, 188289, 262232, 264678, 269247, 266801),
+        "bundled/icon_themes/水彩.json" to setOf(183743, 188289, 262232, 264678, 269247, 266801, 272667, 272801, 273016, 272705, 272839, 289976, 290112),
         "bundled/keyboard_layouts/TextKeyboardLayout.水彩.json" to setOf(30782, 29432, 34547, 35444),
-        "bundled/themes/水彩.json" to setOf(838),
+        "bundled/themes/水彩.json" to setOf(838, 817, 844),
+        "bundled/themes/Caramel Dawn.json" to setOf(821, 847),
+        "bundled/themes/Caramel Ember.json" to setOf(849, 875),
         "bundled/icon_themes/普蓝.json" to setOf(62181, 83553, 105328),
         "bundled/keyboard_layouts/TextKeyboardLayout.普蓝.json" to setOf(9436, 9902, 13424),
         "bundled/themes/普蓝.json" to setOf(701),
@@ -99,14 +103,27 @@ object BundledPresets {
      * 主题改名会留下旧文件名的那一份，它与新文件同名不同名地并存，主题列表里就会出现
      * 两张几乎一样的卡片。内容摘要未知或用户改过的文件保留，与 [installAsset] 的判定一致。
      */
-    // Exact raw Git blob bytes from ancestors of 393f5b593db682091a52101df46dd68b096b0afc.
-    // Unproven historical sizes or APK line-ending variants are deliberately preserved.
+    // Match only bytes verified against Git blobs or a previously built APK.
     private val originalAssetDigests = mapOf(
+        "bundled/themes/水彩.json" to setOf("be8b517d41aa102aa208b0e3bf584f4ed57031b1bb3e786286f3593194b25e61", "96c8650919c640a6e772a1eb1ee82f4964903a7ac82b1c907abcd453e7ef2117"),
+        "bundled/themes/Caramel Dawn.json" to setOf("68c5a56df986c25adb79cbb29977c502ea3df50c74f7a309c08caf5f95097502", "97e3de79389be0dfc454e6d806d5f1f74b92e18ad1e7707c332a6df606a877c5"),
+        "bundled/themes/Caramel Ember.json" to setOf("159eb32c9061ef6ec015d59743cdf65e6f039e0ff87e6cbafac9620cba9fe52b", "63e34fcdb7e595d5436018f0131b355f11620dd2a593c4bac6a22a73f821e0ce"),
         "bundled/keyboard_layouts/TextKeyboardLayout.QM-朝花.json" to setOf("8f2cad4cd902de675a70f972481d7b612cb7bdeeadfc1e1180132ad29ca1f2c8"),
         "bundled/themes/普蓝.json" to setOf("cf9d28619794404226afa5e8439cca27b34c7040a62533eb00ab6762bc9a13db"),
         "bundled/fonts/字体图标.otf" to setOf("613c6c34aeb93b6d2ab2ff9f35fec27a6a94d8cca05908de9b253c6eeb99776b"),
         "bundled/icon_themes/普蓝.json" to setOf("b60f8c2d757abc4c46acff75b69cc35dc962c7d04d6b2556250ed1588e66af8b"),
-        "bundled/icon_themes/水彩.json" to setOf("deb78e0e0df46e6198352d0fa3fbf316e37dbda7d7423d56191d64ab2f121733"),
+        "bundled/icon_themes/水彩.json" to setOf(
+            "deb78e0e0df46e6198352d0fa3fbf316e37dbda7d7423d56191d64ab2f121733",
+            "dfcf4977d931834089aff9c2de2fc6e9704bf1b060cf4cfa482bb4dfb1af6ab9",
+            "f1a5fa4a9590ede3f30d2ebac94bf3c1f8c72d42da1b567b4d59447d244822b7",
+            "32a511919f3a81e399a3c93befdcc2b1f48ace469bb5ed4d8df5d4b3f00b19e4",
+            // Previous watercolor.tgskin icon entry (LF) and its checked-out JSON (CRLF).
+            "ee97107157face6e5defc8ca4219d856c9cf1fca2f4abf0cc47e573795b950ca",
+            "c4e00e99c41f34f91db38213d7b2cdc791df33cc8c87dfcd42d6a4086497b0dd",
+            // Previous watercolor.tgskin entry before Today (LF), and its checked-out JSON (CRLF).
+            "340d9e5bf65dbceb4105535c7b56611856f9e9a3c0b23bd3d7549c59cb09c41c",
+            "7efa23aa5eb00f7cac93fdeaf1dde721e928ce8a80555fd15b94d9a42035bc32",
+        ),
         "bundled/keyboard_layouts/TextKeyboardLayout.普蓝.json" to setOf("d0ca164a1f9e797026b0fb11b7bc90c2189be50ccde05d8853373778c6f69a48"),
         "bundled/keyboard_layouts/TextKeyboardLayout.水彩.json" to setOf("f3133c7393aee97e4febdfee6bb9f9d86734c74b4708e17e320c26f619fdcd97"),
         "bundled/icon_themes/谷歌.json" to setOf("1428a57ea4d63793f0331ead33ca36a48346333321e1a4dc07616b838e671cb6"),
@@ -126,24 +143,18 @@ object BundledPresets {
         "长日将烬.json",
         "braun-minimal-dark.json",
         "braun-minimal-light.json",
-        "Caramel Dawn.json",
-        "Caramel Ember.json",
         "github-dark-dim.json",
         "industrial-orange-light.json",
         "isGboard.json",
         "sage-journey.json",
         "WeChat Dark.json",
-        "wechat-light.json",
-        "水彩.json",
-        "普蓝.json"
+        "wechat-light.json"
     )
 
     private val iconThemeAssets = listOf(
         "谷歌.json",
         "无题.json",
-        "长日将烬.json",
-        "水彩.json",
-        "普蓝.json"
+        "长日将烬.json"
     )
 
     /**
@@ -152,6 +163,28 @@ object BundledPresets {
      */
     private val fontAssets = listOf(
         "字体图标.otf"
+    )
+
+    private const val CARAMEL_LIGHT = "焦糖·浅色"
+    private const val CARAMEL_DARK = "焦糖·深色"
+    internal val renamedCaramelThemes = mapOf("Caramel Dawn" to CARAMEL_LIGHT, "Caramel Ember" to CARAMEL_DARK)
+
+    // Only shipped entries map to these fixed destinations. The same archives can be shared
+    // through the regular importer, which allocates new names for user imports.
+    private fun kitEntries(name: String) = mapOf(
+        "icons/icon_theme.json" to "icon_themes/$name.json",
+        "fonts/files/字体图标.otf" to "fonts/theme-fontsets/$name/字体图标.otf",
+        "fonts/fontset.json" to "fonts/theme-fontsets/$name/fontset.json",
+        "theme/theme.json" to "theme/$name.json",
+    )
+
+    private val skinBundles = mapOf(
+        "watercolor.tgskin" to kitEntries("水彩"),
+        "prussian-blue.tgskin" to kitEntries("普蓝"),
+        "caramel.tgskin" to mapOf(
+            "theme/theme.json" to "theme/$CARAMEL_LIGHT.json",
+            "theme_dark/theme.json" to "theme/$CARAMEL_DARK.json",
+        ),
     )
 
     const val POPUP_PRESET_ASSET = "bundled/keyboard_layouts/PopupPreset.json"
@@ -215,6 +248,11 @@ object BundledPresets {
             installAsset("bundled/themes/$name", File(themeDir, name)).let { installedCount += it }
         }
 
+        skinBundles.forEach { (archive, targets) ->
+            installedCount += installSkinBundle(extDir, archive, targets)
+        }
+        installedCount += retireCaramelOriginals(themeDir)
+
         // 图标主题：安装到 icon_themes/
         val iconThemeDir = File(extDir, "icon_themes").apply { mkdirs() }
         iconThemeAssets.forEach { name ->
@@ -232,9 +270,38 @@ object BundledPresets {
         }
     }
 
-    /**
-     * 安装单个 asset。返回 1 表示本次实际写出了文件，0 表示跳过（已处理/已存在/读取失败）。
-     */
+    private fun retireCaramelOriginals(themeDir: File): Int = synchronized(ThemeFilesManager) {
+        val originals = renamedCaramelThemes.keys.map { File(themeDir, "$it.json") }.filter { file ->
+            val path = "bundled/themes/${file.name}"
+            knownOriginalDigest(path, file, assetSizes[path]) != null
+        }
+        if (originals.isEmpty()) return@synchronized 0
+        // A pre-existing definition can have the expected filename but fail to load.
+        val installed = ThemeFilesManager.listThemes()
+        if (installed.none { it.name == CARAMEL_LIGHT && !it.isDark } ||
+            installed.none { it.name == CARAMEL_DARK && it.isDark }) return@synchronized 0
+        originals.count { it.delete() }
+    }
+
+    private fun installSkinBundle(extDir: File, archive: String, targets: Map<String, String>): Int = runCatching {
+        val contents = mutableMapOf<String, ByteArray>()
+        ZipInputStream(appContext.assets.open("bundled/skins/$archive")).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name in targets) contents[entry.name] = zip.readBytes()
+            }
+        }
+        require(contents.keys == targets.keys) { "Missing component in $archive" }
+        // Install bindings before publishing their theme. Keep the original logical asset IDs
+        // so upgrades use the same digest checks as previously standalone definitions/icons.
+        targets.entries.sumOf { (entry, relative) ->
+            val file = File(extDir, relative)
+            val path = if (relative.startsWith("theme/")) "bundled/themes/${file.name}" else "bundled/$relative"
+            installAsset(path, file, contents.getValue(entry)).also { check(file.isFile) { "Cannot install $relative" } }
+        }
+    }.onFailure { Timber.w(it, "Failed to install bundled skin %s", archive) }.getOrDefault(0)
+
+    /** 安装单个 asset。返回 1 表示本次实际写出了文件，0 表示跳过。 */
     private fun installAsset(assetPath: String, dest: File, assetBytes: ByteArray? = readAsset(assetPath)): Int {
         val bytes = assetBytes ?: return 0
         val tag = "$assetPath#${bytes.size}"

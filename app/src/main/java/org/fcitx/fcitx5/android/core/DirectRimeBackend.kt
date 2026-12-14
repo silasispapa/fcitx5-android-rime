@@ -8,6 +8,7 @@ import androidx.tracing.trace
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
 import org.fcitx.directrime.Native
 import org.fcitx.directrime.Snapshot
 import org.fcitx.fcitx5.android.FcitxApplication
@@ -15,7 +16,6 @@ import org.fcitx.fcitx5.android.BuildConfig
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.core.data.DataManager
 import org.fcitx.fcitx5.android.core.engine.RimeEngineStore
-import org.fcitx.fcitx5.android.core.engine.RimeEngineSelection
 import org.fcitx.fcitx5.android.data.WanxiangAdvancedFiles
 import org.fcitx.fcitx5.android.data.RimeProfileImportTransaction
 import org.fcitx.fcitx5.android.data.RimeProfileUpdateInstaller
@@ -28,7 +28,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /** Original frontend contract implemented directly on librime's single owner thread. */
-class DirectRimeBackend(context: Context) : InputEngine {
+class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnapshotSource {
     private val context = FcitxApplication.getInstance().directBootAwareContext
     private val directBootMode = FcitxApplication.getInstance().isDirectBootMode
     private val owner = Executors.newSingleThreadExecutor { Thread(it, "rime-main") }.asCoroutineDispatcher()
@@ -45,6 +45,13 @@ class DirectRimeBackend(context: Context) : InputEngine {
     private val bindingLock = Any()
     private val keyGate = InputKeyGate()
     private data class Binding(val generation: Long, val program: String, val flags: CapabilityFlags, val needsRime: Boolean)
+    private class ImportProfilePreparation(
+        val archivePath: String,
+        val destinationPath: String,
+        val registeredProfiles: Set<String>,
+    ) {
+        var transaction: RimeProfileImportTransaction? = null
+    }
     @Volatile private var binding: Binding? = null
     override val inputSession get() = epoch.get()
     override fun invalidateInputSession(): Long {
@@ -92,6 +99,8 @@ class DirectRimeBackend(context: Context) : InputEngine {
     }
     override fun releaseInputKey(ticket: InputKeyGate.Ticket) = keyGate.release(ticket)
     private val events = InputEventQueue()
+    // Owner-only sequence, deliberately independent of input/session and native revisions.
+    private var inputEventBarrierId = 0L
     private val flow = MutableSharedFlow<FcitxEvent<*>>(extraBufferCapacity = 64)
     override val eventFlow = flow.asSharedFlow()
     private val config = DirectRimeConfig(this.context)
@@ -182,7 +191,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
                 }
             }
             override fun leaveMaintenance() { maintenance = false; keyGate.running(started) }
-            override suspend fun onOwner(operation: () -> Unit) = this@DirectRimeBackend.onOwner(operation)
+            override suspend fun <T> onOwner(operation: () -> T) = this@DirectRimeBackend.onOwner(operation)
             override fun clearBinding(generation: Long) = this@DirectRimeBackend.clearBinding(generation)
             override fun publishMaintenanceStatus(generation: Long) {
                 publicationState.clearStatusActions()
@@ -229,6 +238,8 @@ class DirectRimeBackend(context: Context) : InputEngine {
     override val clientPreeditCached get() = publicationState.clientPreeditCached
     override val inputPanelCached get() = publicationState.inputPanelCached
 
+    override fun frontendPublicationFrame() = publicationState.publicationFrame()
+
     init {
         // Emission is independent of the native owner. A slow UI never drops commits
         // and cannot deadlock the owner by requesting a candidate page while collecting.
@@ -255,9 +266,12 @@ class DirectRimeBackend(context: Context) : InputEngine {
                 startupStage("assets") { DataManager.sync() }
                 startupStage("config") { config.load() }
                 startupStage("engine-selection") { engineOperations.configureSelectedEngine() }
-                startupStage("native") { Native.start(shared.absolutePath, config.user.absolutePath, BuildConfig.VERSION_NAME,
-                    fullCheck = engineOperations.newActivation || WanxiangAdvancedFiles.needsDeploymentRepair(config.user),
-                    minLogLevel = DirectRimeEngineLog.minLevel()) }
+                startupStage("native") {
+                    Native.engineLogSink = DirectRimeEngineLog::persist
+                    Native.start(shared.absolutePath, config.user.absolutePath, BuildConfig.VERSION_NAME,
+                        fullCheck = engineOperations.newActivation || WanxiangAdvancedFiles.needsDeploymentRepair(config.user),
+                        minLogLevel = DirectRimeEngineLog.minLevel())
+                }
                 started = true
                 startupError = ""
                 refreshSchemas()
@@ -306,6 +320,32 @@ class DirectRimeBackend(context: Context) : InputEngine {
         finally { Logx.i(LogTag.RimeLifecycle, "startup phase=$name duration_ms=${SystemClock.elapsedRealtime() - start}") }
     }
     private suspend fun <T> onOwner(block: () -> T): T = withContext(owner) { block() }
+
+    override suspend fun enqueueInputEventBarrier(): Long = coroutineScope {
+        check(registry.currentState == FcitxLifecycle.State.READY) { "Input event barrier requires a running backend" }
+        val request = currentCoroutineContext()
+        // Wake capacity waiters on shutdown even if the Main collector has already detached.
+        val stopping = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
+            registry.stateFlow.first { it != FcitxLifecycle.State.READY }
+            request.cancel(CancellationException("Input event barrier backend stopped"))
+        }
+        try {
+            // As with key admission, backpressure must suspend before entering onOwner.
+            events.awaitCapacity()
+            onOwner {
+                request.ensureActive()
+                check(registry.currentState == FcitxLifecycle.State.READY) { "Input event barrier backend stopped" }
+                check(inputEventBarrierId < Long.MAX_VALUE) { "Input event barrier IDs exhausted" }
+                val id = ++inputEventBarrierId
+                events.offer(listOf(FcitxEvent.InputBarrierEvent(id).apply {
+                    inputSession = this@DirectRimeBackend.inputSession
+                }))
+                id
+            }
+        } finally {
+            stopping.cancel()
+        }
+    }
     private fun nativeTiming(values: LongArray = Native.operationTiming()): String =
         "core_us=${values[0] / 1000} read_commit_us=${values[1] / 1000} read_context_us=${values[2] / 1000} read_status_us=${values[3] / 1000} input_tabs_us=${values[4] / 1000} core_cpu_us=${if (values[5] < 0) -1 else values[5] / 1000} core_minflt=${values[6]} core_majflt=${values[7]} core_nvcsw=${values[8]} core_nivcsw=${values[9]} io_open_us=${values[10] / 1000} io_read_us=${values[11] / 1000} io_write_us=${values[12] / 1000} io_sync_us=${values[13] / 1000} io_stat_us=${values[14] / 1000} io_calls=${values[15]} input_priority=${interactivePriority.lastPriority}"
     private fun refreshSchemas() {
@@ -322,6 +362,15 @@ class DirectRimeBackend(context: Context) : InputEngine {
 
     private fun passwordBlocksIme(): Boolean =
         flags.flags and CapabilityFlag.Password.flag != 0UL && !allowImeInPasswordFields()
+
+    /**
+     * Ordinary editors share one native Rime session by default; sensitive/direct-boot
+     * boundaries still force a fresh isolated native session in the engine itself.
+     * Tests and very early startup paths keep that production default before preferences
+     * are initialized.
+     */
+    private fun useSingleRimeSession(): Boolean =
+        !AppPrefs.isInitialized() || AppPrefs.getInstance().keyboard.useSingleRimeSession.getValue()
 
     private fun forwardsKeysDirectly(): Boolean = directBootMode ||
         flags.flags and CapabilityFlag.Disable.flag != 0UL || passwordBlocksIme()
@@ -362,7 +411,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         val details = interactivePriority.run {
             val before = Native.sessionStats()
             val beginAt = SystemClock.elapsedRealtimeNanos()
-            val result = Native.beginInput(generation, program, noLearning)
+            val result = Native.beginInput(generation, program, noLearning, useSingleRimeSession())
             val beginDone = SystemClock.elapsedRealtimeNanos()
             val beginTiming = if (BuildConfig.INPUT_DIAGNOSTICS) Native.operationTiming() else null
             // Rime already applies saved options, schema resets and its schema-selection
@@ -696,6 +745,26 @@ class DirectRimeBackend(context: Context) : InputEngine {
         act(13, forceCandidates = forceCandidates)
     }
     override suspend fun offsetCandidatePage(delta: Int) { onOwner { repeat(kotlin.math.abs(delta).coerceAtMost(100)) { act(2, delta) } } }
+    override suspend fun triggerStrokeActionIfCurrent(target: StrokeActionTarget): Boolean {
+        // Do not bind to snapshot.revision: rapid strokes must compose on the same root input.
+        if (target.context.inputSession != inputSession || maintenance) return false
+        events.awaitCapacity()
+        return onOwner {
+            val current = snapshot ?: return@onOwner false
+            val state = DirectRimePresentation.strokeState(current, bindingUsable(current) && !bypassesRime())
+            if (!StrokeActionGuard.accepts(target, state, inputSession,
+                    started && !maintenance && current.ready, acceptsInput)) return@onOwner false
+            assetPrewarmer.inputStarted()
+            statusHints.clear()
+            val result = when (target.operation) {
+                StrokeOperation.UNDO -> act(17, 1)
+                StrokeOperation.CLEAR -> act(17, 0)
+                else -> act(16, value = target.operation.code)
+            }
+            result?.ready == true && result.handled
+        }
+    }
+
     override suspend fun triggerCandidateListTabAction(id: Int) { performAction(if (id == -1) 7 else 4, id) }
     override suspend fun triggerCandidateListTabActionIfCurrent(target: CandidateTabActionTarget): Boolean =
         target.id >= -1 &&
@@ -745,7 +814,7 @@ class DirectRimeBackend(context: Context) : InputEngine {
         val noLearning = directBootMode || flags.flags and CapabilityFlag.PasswordOrSensitive.flag != 0UL
         if (noLearning) assetPrewarmer.invalidate()
         if (snapshot?.ready == true && appliedNoLearning != noLearning) {
-            if (act(8, if (noLearning) 1 else 0, "_no_learning")?.ready == true) appliedNoLearning = noLearning
+            if (act(18, if (noLearning) 1 else 0)?.ready == true) appliedNoLearning = noLearning
         }
     } }
     override suspend fun statusArea() = statusAreaActionsCached
@@ -770,17 +839,6 @@ class DirectRimeBackend(context: Context) : InputEngine {
     override suspend fun setRimeOption(name: String, enabled: Boolean): Boolean = onOwner {
         demandSessionForAction()
         act(8, if (enabled) 1 else 0, name)?.ready == true
-    }
-
-    override val supportsSingleFirst: Boolean
-        get() = snapshot?.ready == true &&
-            engineOperations.activeSelection == RimeEngineSelection.Builtin
-
-    override suspend fun setSingleFirstIfCurrent(enabled: Boolean, expectedSession: Long): CandidateActionContext? = onOwner {
-        if (inputSession != expectedSession || !supportsSingleFirst ||
-            (enabled && snapshot?.preedit.isNullOrEmpty())) return@onOwner null
-        if (act(8, if (enabled) 1 else 0, "_single_first")?.ready != true) return@onOwner null
-        candidateActionContext.takeIf { it.inputSession == expectedSession }
     }
 
     private suspend fun maintain(refreshAfterOperation: Boolean = true, operation: () -> Unit) =
@@ -849,7 +907,13 @@ class DirectRimeBackend(context: Context) : InputEngine {
     override suspend fun getAddonConfig(addon: String) = getImConfig(addon)
     override suspend fun setAddonConfig(addon: String, config: RawConfig) = setImConfig(addon, config)
     override suspend fun getImConfig(key: String) = onOwner { config.describe() }
-    override suspend fun setImConfig(key: String, config: RawConfig) { onOwner { this.config.setOptions(config); refreshPresentation() } }
+    override suspend fun setImConfig(key: String, config: RawConfig) {
+        onOwner {
+            org.fcitx.fcitx5.android.daemon.FcitxDaemon.requireUserDataAvailable()
+            this.config.setOptions(config)
+            refreshPresentation()
+        }
+    }
     override suspend fun addons() = arrayOf(
         AddonInfo("rime", context.getString(R.string.direct_rime_ime_name),
             context.getString(R.string.rime_settings), AddonCategory.InputMethod, true, true, true, false)
@@ -945,27 +1009,43 @@ class DirectRimeBackend(context: Context) : InputEngine {
                     { DirectRimeManagementCommands.externalPath(config) },
                     { DirectRimeManagementCommands.newName(config) })
             }
-            "import-profile" -> maintain {
-                require(!directBootMode) { "首次解锁前不能导入 Rime 工作目录" }
-                engineRepository.requireProfileMutationIdle()
-                engineRepository.requireBuiltinForProfileSwitch()
-                val command = DirectRimeManagementCommands.importProfile(config)
-                val destinationPath = command.destinationPath
-                val parent = if (destinationPath.isBlank()) {
-                    this.config.dataRoot.canonicalFile
-                } else {
-                    File(destinationPath).canonicalFile
-                }
-                val profiles = this.config.directoryState().findByName("Profiles")?.value
-                    .orEmpty().lineSequence().filter(String::isNotBlank).toSet()
-                val transaction = RimeProfileImportTransaction.prepare(
-                    command.archivePath,
-                    File(context.cacheDir, "rime-import"),
-                    parent,
-                    profiles,
-                )
-                profileOperations.installImported(transaction)
-            }
+            "import-profile" -> maintenanceCoordinator.runStaged(
+                controlPlaneLease = { org.fcitx.fcitx5.android.daemon.FcitxDaemon.controlPlaneLease() },
+                prologue = {
+                    require(!directBootMode) { "首次解锁前不能导入 Rime 工作目录" }
+                    engineRepository.requireProfileMutationIdle()
+                    engineRepository.requireBuiltinForProfileSwitch()
+                    val command = DirectRimeManagementCommands.importProfile(config)
+                    val profiles = this.config.directoryState().findByName("Profiles")?.value
+                        .orEmpty().lineSequence().filter(String::isNotBlank).toSet()
+                    ImportProfilePreparation(command.archivePath, command.destinationPath, profiles)
+                },
+                stage = { preparation ->
+                    val parent = if (preparation.destinationPath.isBlank()) {
+                        this.config.dataRoot.canonicalFile
+                    } else {
+                        File(preparation.destinationPath).canonicalFile
+                    }
+                    val transaction = RimeProfileImportTransaction.prepare(
+                        preparation.archivePath,
+                        File(context.cacheDir, "rime-import"),
+                        parent,
+                        preparation.registeredProfiles,
+                    )
+                    preparation.transaction = transaction
+                    profileOperations.stageImported(transaction)
+                    transaction
+                },
+                revalidate = { _, _ ->
+                    require(started) { "输入引擎已停止，导入已取消" }
+                    org.fcitx.fcitx5.android.daemon.FcitxDaemon.requireNotShuttingDown()
+                    org.fcitx.fcitx5.android.daemon.FcitxDaemon.requireUserDataAvailable()
+                    engineRepository.requireProfileMutationIdle()
+                    engineRepository.requireBuiltinForProfileSwitch()
+                },
+                commit = { _, transaction -> profileOperations.commitImported(transaction) },
+                abandon = { preparation -> preparation.transaction?.recoverAfterFailure() ?: Unit },
+            )
         }
     }
 }

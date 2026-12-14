@@ -15,6 +15,7 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.text.TextUtils
@@ -24,6 +25,7 @@ import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -36,20 +38,25 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.appcompat.widget.SwitchCompat
 import androidx.activity.result.contract.ActivityResultContracts
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.theme.IconTheme
 import org.fcitx.fcitx5.android.data.theme.IconThemeManager
 import org.fcitx.fcitx5.android.input.config.ButtonIconFile
+import org.fcitx.fcitx5.android.data.theme.InlinePngIcon
 import splitties.resources.color
 import splitties.dimensions.dp
 import org.fcitx.fcitx5.android.utils.settingsColor
+import com.google.android.material.card.MaterialCardView
 
 class IconThemeEditorActivity : SettingsUiActivity() {
     private companion object {
         private const val MENU_DELETE = 1
         private const val MENU_RENAME = 2
         private const val MENU_SAVE = 3
+        private const val STATE_CATEGORY = "icon_category"
+        private const val STATE_ONLY_CUSTOMIZED = "icon_only_customized"
 
         /**
          * Largest icon file accepted from the picker (see A6).
@@ -65,9 +72,25 @@ class IconThemeEditorActivity : SettingsUiActivity() {
     private var isEditingExisting = false
     private var originalName = ""
     private var saveMenuItem: MenuItem? = null
+    private data class CategoryDef(
+        val key: String,
+        val label: String,
+        val sections: List<Pair<String, List<String>>>,
+    )
+    private var selectedCategoryIndex = 0
+    private var onlyCustomized = false
+    private val categoryTabs = mutableListOf<TextView>()
+    private val visibleItems = mutableListOf<Any>()
+    private lateinit var categorySummaryView: TextView
+    private lateinit var customizedSwitch: SwitchCompat
+    private lateinit var categoryEnableSwitch: SwitchCompat
+    private lateinit var categoryEnableTitle: TextView
+    private lateinit var categoryEmptyView: TextView
+    private var updatingCategorySwitch = false
 
     private val adapter = SlotAdapter()
     private val mutableIcons = mutableMapOf<String, String>()
+    private val mutableDisabledCategories = mutableSetOf<String>()
 
     private val iconPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -80,6 +103,8 @@ class IconThemeEditorActivity : SettingsUiActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        selectedCategoryIndex = savedInstanceState?.getInt(STATE_CATEGORY, 0)?.coerceIn(0, 3) ?: 0
+        onlyCustomized = savedInstanceState?.getBoolean(STATE_ONLY_CUSTOMIZED) ?: false
 
         val name = intent.getStringExtra("icon_theme_name")
         if (name != null && name != IconTheme.default().name) {
@@ -95,6 +120,7 @@ class IconThemeEditorActivity : SettingsUiActivity() {
             themeName = generateDefaultName()
         }
         mutableIcons.putAll(theme.icons)
+        mutableDisabledCategories.addAll(theme.disabledCategories)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -106,6 +132,16 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         supportActionBar?.setDisplayHomeAsUpEnabled(true)
         supportActionBar?.title = themeName
 
+        root.addView(buildCategoryControls(), LinearLayout.LayoutParams(matchParent, wrapContent))
+        categoryEmptyView = TextView(this).apply {
+            text = getString(R.string.icon_theme_category_empty)
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(settingsColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            visibility = View.GONE
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+        root.addView(categoryEmptyView, LinearLayout.LayoutParams(matchParent, wrapContent))
         val recyclerView = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@IconThemeEditorActivity)
             adapter = this@IconThemeEditorActivity.adapter
@@ -114,8 +150,191 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         root.addView(recyclerView, LinearLayout.LayoutParams(matchParent, 0, 1f))
 
         setContentView(root)
-
+        refreshCategoryItems()
         refreshSaveButtonState()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt(STATE_CATEGORY, selectedCategoryIndex)
+        outState.putBoolean(STATE_ONLY_CUSTOMIZED, onlyCustomized)
+        super.onSaveInstanceState(outState)
+    }
+
+    private val categories: List<CategoryDef> by lazy {
+        listOf(
+            CategoryDef(IconTheme.CATEGORY_FUNCTION_KEYS, getString(R.string.icon_theme_category_function), listOf(
+                getString(R.string.icon_theme_keyboard_keys) to IconTheme.KEY_SLOTS,
+                getString(R.string.icon_theme_numpad_keys) to IconTheme.NUMPAD_KEY_SLOTS,
+            )),
+            CategoryDef(IconTheme.CATEGORY_TOOLBAR, getString(R.string.icon_theme_category_toolbar), listOf(
+                getString(R.string.icon_theme_toolbar_buttons) to IconTheme.TOOLBAR_SLOTS,
+            )),
+            CategoryDef(IconTheme.CATEGORY_SYSTEM, getString(R.string.icon_theme_category_system), listOf(
+                getString(R.string.icon_theme_system_buttons) to IconTheme.SYSTEM_SLOTS,
+            )),
+            CategoryDef(IconTheme.CATEGORY_LETTERS, getString(R.string.icon_theme_category_letters), listOf(
+                getString(R.string.icon_theme_letter_keys) to IconTheme.LETTER_SLOTS,
+            )),
+        )
+    }
+
+    private fun buildCategoryControls(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(12), dp(8), dp(12), dp(6))
+
+        val scroll = HorizontalScrollView(this@IconThemeEditorActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            val tabs = LinearLayout(this@IconThemeEditorActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                categories.forEachIndexed { index, category ->
+                    val tab = TextView(this@IconThemeEditorActivity).apply {
+                        text = category.label
+                        gravity = Gravity.CENTER
+                        textSize = 13f
+                        minHeight = dp(44)
+                        setPadding(dp(14), dp(8), dp(14), dp(8))
+                        setOnClickListener {
+                            selectedCategoryIndex = index
+                            refreshCategoryItems()
+                        }
+                    }
+                    categoryTabs += tab
+                    addView(tab, LinearLayout.LayoutParams(wrapContent, wrapContent).apply {
+                        marginEnd = dp(6)
+                    })
+                }
+            }
+            addView(tabs)
+        }
+        addView(scroll, LinearLayout.LayoutParams(matchParent, wrapContent))
+
+        val summaryRow = LinearLayout(this@IconThemeEditorActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            categorySummaryView = TextView(this@IconThemeEditorActivity).apply {
+                textSize = 12f
+                setTextColor(settingsColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+            }
+            addView(categorySummaryView, LinearLayout.LayoutParams(0, wrapContent, 1f))
+            customizedSwitch = SwitchCompat(this@IconThemeEditorActivity).apply {
+                text = getString(R.string.icon_theme_category_filter_customized)
+                textSize = 12f
+                setOnCheckedChangeListener { _, checked ->
+                    onlyCustomized = checked
+                    refreshCategoryItems()
+                }
+            }
+            addView(customizedSwitch, LinearLayout.LayoutParams(wrapContent, wrapContent))
+        }
+        addView(summaryRow, LinearLayout.LayoutParams(matchParent, wrapContent))
+
+        val enabledCard = MaterialCardView(this@IconThemeEditorActivity).apply {
+            radius = dp(16).toFloat()
+            cardElevation = 0f
+            strokeWidth = 0
+            setCardBackgroundColor(settingsColor(com.google.android.material.R.attr.colorSurfaceContainerHigh))
+            val row = LinearLayout(this@IconThemeEditorActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(8), dp(12), dp(8))
+                val copy = LinearLayout(this@IconThemeEditorActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    categoryEnableTitle = TextView(this@IconThemeEditorActivity).apply {
+                        textSize = 14f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(settingsColor(com.google.android.material.R.attr.colorOnSurface))
+                    }
+                    addView(categoryEnableTitle)
+                    addView(TextView(this@IconThemeEditorActivity).apply {
+                        text = getString(R.string.icon_theme_category_enabled_description)
+                        textSize = 12f
+                        setTextColor(settingsColor(com.google.android.material.R.attr.colorOnSurfaceVariant))
+                    })
+                }
+                addView(copy, LinearLayout.LayoutParams(0, wrapContent, 1f))
+                categoryEnableSwitch = SwitchCompat(this@IconThemeEditorActivity).apply {
+                    setOnCheckedChangeListener { _, checked ->
+                        if (!updatingCategorySwitch) setCategoryEnabled(checked)
+                    }
+                }
+                addView(categoryEnableSwitch)
+            }
+            addView(row)
+        }
+        addView(enabledCard, LinearLayout.LayoutParams(matchParent, wrapContent).apply {
+            topMargin = dp(4)
+        })
+    }
+
+    private fun refreshCategoryItems() {
+        if (!::categorySummaryView.isInitialized) return
+        val category = categories[selectedCategoryIndex]
+        categoryTabs.forEachIndexed { index, view ->
+            val selected = index == selectedCategoryIndex
+            view.setTextColor(settingsColor(if (selected) {
+                com.google.android.material.R.attr.colorOnPrimaryContainer
+            } else {
+                com.google.android.material.R.attr.colorOnSurfaceVariant
+            }))
+            view.background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(settingsColor(if (selected) {
+                    com.google.android.material.R.attr.colorSecondaryContainer
+                } else {
+                    com.google.android.material.R.attr.colorSurfaceContainer
+                }))
+            }
+        }
+        categoryTabs.getOrNull(selectedCategoryIndex)?.let {
+            (it.parent?.parent as? HorizontalScrollView)?.post {
+                val target = it.left - dp(12)
+                (it.parent?.parent as? HorizontalScrollView)?.smoothScrollTo(target.coerceAtLeast(0), 0)
+            }
+        }
+
+        val allSlots = category.sections.flatMap { it.second }
+        val customCount = allSlots.count { !mutableIcons[it].isNullOrEmpty() }
+        categorySummaryView.text = getString(R.string.icon_theme_category_count, customCount, allSlots.size)
+        categoryEnableTitle.text = getString(R.string.icon_theme_category_enable_title, category.label)
+        updatingCategorySwitch = true
+        val isEnabled = category.key !in mutableDisabledCategories
+        categoryEnableSwitch.isChecked = isEnabled
+        customizedSwitch.isChecked = onlyCustomized
+        updatingCategorySwitch = false
+
+        visibleItems.clear()
+        category.sections.forEach { (title, slots) ->
+            val filtered = slots.filter { slot ->
+                IconTheme.categoryForSlot(slot) == category.key &&
+                    (!onlyCustomized || !mutableIcons[slot].isNullOrEmpty())
+            }
+            if (filtered.isNotEmpty()) {
+                visibleItems.add(SectionHeader(title, filtered.count { !mutableIcons[it].isNullOrEmpty() }))
+                visibleItems.addAll(filtered)
+            }
+        }
+        categoryEmptyView.visibility = if (visibleItems.isEmpty()) View.VISIBLE else View.GONE
+        adapter.notifyDataSetChanged()
+        refreshSaveButtonState()
+    }
+
+    private fun setCategoryEnabled(enabled: Boolean) {
+        val category = categories[selectedCategoryIndex]
+        if (enabled) mutableDisabledCategories.remove(category.key)
+        else mutableDisabledCategories.add(category.key)
+
+        if (isEditingExisting) {
+            val stored = IconThemeManager.iconThemes.drop(1).firstOrNull { it.name == originalName } ?: theme
+            val updated = stored.copy(
+                version = stored.version + 1,
+                disabledCategories = mutableDisabledCategories.toSet(),
+            )
+            IconThemeManager.saveTheme(updated)
+            theme = updated
+        }
+        refreshCategoryItems()
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -151,6 +370,8 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         return true
     }
 
+
+
     private fun generateDefaultName(): String {
         val existing = IconThemeManager.iconThemes.map { it.name }.toSet()
         var i = 1
@@ -174,11 +395,12 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         }
         val customizedIcons = mutableIcons.filterValues { it.isNotEmpty() }
         val generatedThumbnail = IconThemeManager.buildThemeThumbnailSvg(customizedIcons)
-        val updated = IconTheme(
+        val updated = theme.copy(
             name = themeName,
             author = theme.author,
             version = theme.version + 1,
             thumbnailSvg = generatedThumbnail ?: theme.thumbnailSvg,
+            disabledCategories = mutableDisabledCategories.toSet(),
             icons = customizedIcons.toMap()
         )
         val wasActive = isEditingExisting && IconThemeManager.activeTheme.name == originalName
@@ -295,14 +517,15 @@ class IconThemeEditorActivity : SettingsUiActivity() {
     }
 
     private fun notifySlotChanged(slot: String) {
-        val pos = allFlattenedSlots.indexOf(slot)
+        val pos = visibleItems.indexOf(slot)
         if (pos >= 0) adapter.notifyItemChanged(pos)
-        refreshSaveButtonState()
+        refreshCategoryItems()
     }
 
     private fun hasUnsavedChanges(): Boolean {
         if (!isEditingExisting) return true
         if (themeName != originalName) return true
+        if (mutableDisabledCategories != theme.disabledCategories) return true
         return mutableIcons.filterValues { it.isNotEmpty() } != theme.icons.filterValues { it.isNotEmpty() }
     }
 
@@ -362,33 +585,14 @@ class IconThemeEditorActivity : SettingsUiActivity() {
             .show()
     }
 
-    private val groupedSections: List<Pair<String, List<String>>> by lazy {
-        listOf(
-            getString(R.string.icon_theme_keyboard_keys) to IconTheme.KEY_SLOTS,
-            getString(R.string.icon_theme_letter_keys) to IconTheme.LETTER_SLOTS,
-            getString(R.string.icon_theme_numpad_keys) to IconTheme.NUMPAD_KEY_SLOTS,
-            getString(R.string.icon_theme_toolbar_buttons) to IconTheme.TOOLBAR_SLOTS,
-            getString(R.string.icon_theme_system_buttons) to IconTheme.SYSTEM_SLOTS
-        )
-    }
-
-    private val allFlattenedSlots: List<Any> by lazy {
-        val result = mutableListOf<Any>()
-        for ((title, slots) in groupedSections) {
-            result.add(SectionHeader(title, slots.count { mutableIcons[it]?.isNotEmpty() == true }))
-            result.addAll(slots)
-        }
-        result
-    }
-
     private inner class SlotAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private val VIEW_HEADER = 0
         private val VIEW_SLOT = 1
 
         override fun getItemViewType(position: Int): Int =
-            if (allFlattenedSlots[position] is SectionHeader) VIEW_HEADER else VIEW_SLOT
+            if (visibleItems[position] is SectionHeader) VIEW_HEADER else VIEW_SLOT
 
-        override fun getItemCount(): Int = allFlattenedSlots.size
+        override fun getItemCount(): Int = visibleItems.size
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
             return when (viewType) {
@@ -411,7 +615,7 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            val item = allFlattenedSlots[position]
+            val item = visibleItems[position]
             when {
                 item is SectionHeader -> {
                     val tv = holder.itemView as TextView
@@ -605,79 +809,6 @@ class IconThemeEditorActivity : SettingsUiActivity() {
         currentDialog = dialog
     }
 
-    // ... (getDefaultIconResForSlot remains unchanged)
-
-    private fun getDefaultIconResForSlot(slot: String): Int = when (slot) {
-        "keys.capslock.none" -> R.drawable.ic_capslock_none
-        "keys.capslock.once" -> R.drawable.ic_capslock_once
-        "keys.capslock.lock" -> R.drawable.ic_capslock_lock
-        "keys.backspace" -> R.drawable.ic_baseline_backspace_24
-        "keys.return.default" -> R.drawable.ic_baseline_keyboard_return_24
-        "keys.return.go" -> R.drawable.ic_baseline_arrow_forward_24
-        "keys.return.search" -> R.drawable.ic_baseline_search_24
-        "keys.return.send" -> R.drawable.ic_baseline_send_24
-        "keys.return.next" -> R.drawable.ic_baseline_keyboard_tab_24
-        "keys.return.previous" -> R.drawable.ic_baseline_keyboard_tab_reverse_24
-        "keys.return.done" -> R.drawable.ic_baseline_done_24
-        "keys.language" -> R.drawable.ic_language_switch_zh
-        "keys.language_ascii" -> R.drawable.ic_language_switch_ascii
-        "keys.quickphrase" -> R.drawable.ic_baseline_format_quote_24
-        "keys.space" -> R.drawable.ic_baseline_space_bar_24
-        "keys.comma" -> R.drawable.ic_baseline_tag_faces_24
-        "keys.period" -> R.drawable.ic_baseline_text_format_24
-        "keys.numpad" -> R.drawable.ic_number_pad
-        "keys.emoji" -> R.drawable.ic_baseline_tag_faces_24
-        "keys.symbols" -> R.drawable.ic_baseline_emoji_symbols_24
-        "keys.unicode" -> R.drawable.ic_logo_unicode
-        "keys.pageup" -> R.drawable.ic_baseline_arrow_upward_24
-        "keys.pagedown" -> R.drawable.ic_baseline_arrow_downward_24
-        "keys.cursor_up" -> R.drawable.ic_baseline_keyboard_arrow_up_24
-        "keys.cursor_down" -> R.drawable.ic_baseline_keyboard_arrow_down_24
-        "keys.cursor_left" -> R.drawable.ic_baseline_keyboard_arrow_left_24
-        "keys.cursor_right" -> R.drawable.ic_baseline_keyboard_arrow_right_24
-        "keys.home" -> R.drawable.ic_baseline_first_page_24
-        "keys.end" -> R.drawable.ic_baseline_last_page_24
-        "text_editor.select_all" -> R.drawable.ic_baseline_text_format_24
-        "text_editor.cut" -> R.drawable.ic_baseline_edit_24
-        "text_editor.copy" -> R.drawable.ic_baseline_content_copy_24
-        "text_editor.paste" -> R.drawable.ic_baseline_content_paste_24
-        "text_editor.backspace" -> R.drawable.ic_baseline_backspace_24
-        "text_editor.layout" -> R.drawable.ic_baseline_keyboard_24
-        "toolbar.undo" -> R.drawable.ic_baseline_undo_24
-        "toolbar.redo" -> R.drawable.ic_baseline_redo_24
-        "toolbar.cursor_move" -> R.drawable.ic_cursor_move
-        "toolbar.floating_toggle" -> R.drawable.ic_floating_toggle_24
-        "toolbar.split_keyboard" -> R.drawable.ic_split_keyboard_24
-        "toolbar.clipboard" -> R.drawable.ic_clipboard
-        "toolbar.more" -> R.drawable.ic_baseline_more_horiz_24
-        "toolbar.language_switch" -> R.drawable.ic_language_switch_zh
-        "toolbar.language_switch_ascii" -> R.drawable.ic_language_switch_ascii
-        "toolbar.theme" -> R.drawable.ic_baseline_palette_24
-        "toolbar.theme_toggle" -> R.drawable.ic_theme_light_dark_24
-        "toolbar.random_theme" -> R.drawable.ic_random_theme_24
-        "toolbar.icon_theme" -> R.drawable.ic_icon_theme_24
-        "toolbar.input_method_options" -> R.drawable.ic_baseline_language_24
-        "toolbar.switch_input_method" -> R.drawable.ic_baseline_keyboard_24
-        "toolbar.rime_schema_menu" -> R.drawable.ic_baseline_library_books_24
-        "toolbar.reload_config" -> R.drawable.ic_baseline_sync_24
-        "toolbar.virtual_keyboard" -> R.drawable.ic_baseline_keyboard_24
-        "toolbar.one_handed_keyboard" -> R.drawable.ic_baseline_keyboard_tab_24
-        "toolbar.browse_user_data" -> R.drawable.ic_baseline_more_horiz_24
-        "toolbar.settings_global" -> R.drawable.ic_baseline_tune_24
-        "toolbar.settings_ime" -> R.drawable.ic_baseline_language_24
-        "toolbar.edit_layout" -> R.drawable.ic_baseline_keyboard_24
-        "toolbar.edit_fontset" -> R.drawable.ic_baseline_text_format_24
-        "system.toolbar_toggle" -> R.drawable.ic_baseline_more_horiz_24
-        "system.hide_keyboard" -> R.drawable.ic_baseline_arrow_drop_down_24
-        "system.voice_input" -> R.drawable.ic_baseline_keyboard_voice_24
-        "system.back" -> R.drawable.ic_baseline_arrow_back_24
-        "system.editor_info" -> R.drawable.ic_baseline_info_24
-        "system.settings" -> R.drawable.ic_baseline_settings_24
-        "system.clipboard_delete" -> R.drawable.ic_baseline_delete_sweep_24
-        "system.clipboard_search" -> R.drawable.ic_clipboard_history_search_24
-        else -> 0
-    }
-
     private val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
     private val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
     data class SectionHeader(val title: String, val customCount: Int)
@@ -793,10 +924,12 @@ class SlotRowUi(private val ctx: android.content.Context) {
 
         // Classification must not depend on successful parsing: broken graphics are still not text.
         fun isGraphicContent(value: String?): Boolean = !value.isNullOrEmpty() &&
-            (ButtonIconFile.isFileIcon(value) || hasSvgMarkup(value) || normalizeXmlContent(value).startsWith("<"))
+            (ButtonIconFile.isFileIcon(value) || InlinePngIcon.isPngData(value) ||
+                hasSvgMarkup(value) || normalizeXmlContent(value).startsWith("<"))
 
         fun previewSummary(value: String?): String {
             if (value.isNullOrEmpty()) return "--"
+            if (InlinePngIcon.isPngData(value)) return "PNG"
             if (hasSvgMarkup(value)) return "SVG"
             if (normalizeXmlContent(value).startsWith("<")) return "XML"
             val label = if (ButtonIconFile.isFileIcon(value)) value.substringAfterLast('/') else value
@@ -877,6 +1010,15 @@ class SlotRowUi(private val ctx: android.content.Context) {
                 }
             }
             return when {
+                InlinePngIcon.isPngData(value) -> InlinePngIcon.load(value, ctx.resources)?.mutate()?.apply {
+                    val size = ctx.dp(previewSizeDp)
+                    setBounds(0, 0, size, size)
+                    if (InlinePngIcon.shouldTint(value)) {
+                        setTint(ctx.settingsColor(android.R.attr.textColorPrimary))
+                    } else {
+                        setTintList(null)
+                    }
+                }
                 hasSvgMarkup(value) -> renderSvgPreview(ctx, value, previewSizeDp)?.mutate()?.apply {
                     if (IconThemeManager.shouldTintInlineSvg(value)) {
                         setTint(ctx.settingsColor(android.R.attr.textColorPrimary))

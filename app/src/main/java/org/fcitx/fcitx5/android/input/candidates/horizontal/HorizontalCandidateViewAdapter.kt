@@ -221,7 +221,7 @@ open class HorizontalCandidateViewAdapter(
 
     @CallSuper
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): CandidateViewHolder {
-        val ui = CandidateItemUi(parent.context, theme, candFont, commentFont)
+        val ui = CandidateItemUi(parent.context, theme, candFont, commentFont, barStyle = true)
         ui.setHorizontalOverflowEnabled(horizontalOverflowEnabled)
         ui.root.apply {
             minimumWidth = dp(HorizontalCandidateComponent.itemMinWidthDp())
@@ -261,7 +261,8 @@ open class HorizontalCandidateViewAdapter(
         holder.update(position + indexOffset, candidate)
     }
 
-    override fun onBindViewHolder(holder: CandidateViewHolder, position: Int, payloads: MutableList<Any>) {
+    override fun onBindViewHolder(holder: CandidateViewHolder, position: Int, payloads: MutableList<Any>) =
+        org.fcitx.fcitx5.android.utils.P4ViewTiming.spanLazy("candidate.bind_payload", { "horizontal" }, { org.fcitx.fcitx5.android.utils.P4ViewTiming.viewId(holder.itemView) }) {
         if (payloads.isNotEmpty() && payloads.all { it === BadgePositionChanged || it === HighlightChanged }) {
             if (payloads.any { it === BadgePositionChanged }) {
                 holder.ui.setIndexBadge(

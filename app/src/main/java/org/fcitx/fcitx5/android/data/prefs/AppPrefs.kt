@@ -22,6 +22,8 @@ import org.fcitx.fcitx5.android.input.candidates.horizontal.HorizontalCandidateM
 import org.fcitx.fcitx5.android.input.keyboard.KeyboardHeightPercentBase
 import org.fcitx.fcitx5.android.input.keyboard.SpaceKeyLabelMode
 import org.fcitx.fcitx5.android.input.keyboard.SpaceLongPressBehavior
+import org.fcitx.fcitx5.android.input.keyboard.StrokeGestureSensitivity
+import org.fcitx.fcitx5.android.input.keyboard.StrokeGestureSensitivityLevel
 import org.fcitx.fcitx5.android.input.keyboard.SwipeSymbolDirection
 import org.fcitx.fcitx5.android.input.editing.TextEditingStyle
 import org.fcitx.fcitx5.android.input.config.UserConfigFiles
@@ -204,6 +206,14 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
         val inlineSuggestions = switch(R.string.inline_suggestions, "inline_suggestions", true)
         val toolbarNumRowOnPassword =
             switch(R.string.toolbar_num_row_on_password, "toolbar_num_row_on_password", true)
+        // 默认开启：普通输入框跨应用复用同一个 Rime 会话，保留方案和开关状态；
+        // 密码等敏感输入仍始终重建隔离会话。
+        val useSingleRimeSession = switch(
+            R.string.use_single_rime_session,
+            "use_single_rime_session",
+            true,
+            R.string.use_single_rime_session_summary
+        )
         // 默认关闭：密码框只把按键直录给编辑器，不进 Rime，因而无法切到中文等方案。
         // 开启后密码框的按键交给 Rime，但该输入框仍然不学习、不计统计、不开放语音输入。
         val allowImeInPasswordFields = switch(
@@ -233,6 +243,23 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "swipe_symbol_behavior",
             SwipeSymbolDirection.Auto
         )
+        val strokeGestureEnabled = switch(
+            R.string.stroke_gesture_enabled,
+            "stroke_gesture_enabled",
+            false
+        )
+        val strokeGestureSensitivity = enumList(
+            R.string.stroke_gesture_sensitivity,
+            "stroke_gesture_sensitivity",
+            StrokeGestureSensitivity.DEFAULT_VALUE,
+            listOf(
+                StrokeGestureSensitivityLevel.LOW,
+                StrokeGestureSensitivityLevel.MEDIUM,
+                StrokeGestureSensitivityLevel.HIGH
+            )
+        ) {
+            strokeGestureEnabled.getValue()
+        }
         val longPressDelay = int(
             R.string.keyboard_long_press_delay,
             "keyboard_long_press_delay",
@@ -369,6 +396,13 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             200,
             "%",
             10
+        )
+
+        val toolbarCandidateAnimation = switch(
+            R.string.toolbar_candidate_animation,
+            "toolbar_candidate_animation",
+            false,
+            summary = R.string.toolbar_candidate_animation_summary,
         )
 
         // ===== Split keyboard settings =====
@@ -638,6 +672,40 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
 
         val candidateHighlightRadius =
             int(R.string.candidate_highlight_radius, "candidate_highlight_radius", 2, 0, 48, "dp")
+
+        val candidateJellyEnabled = switch(
+            R.string.candidate_jelly_enabled,
+            "candidate_jelly_enabled",
+            false,
+            R.string.candidate_jelly_enabled_summary
+        )
+
+        val candidateJellyMoveEnabled = switch(
+            R.string.candidate_jelly_move_enabled,
+            "candidate_jelly_move_enabled",
+            false,
+            R.string.candidate_jelly_move_enabled_summary
+        )
+
+        val candidateJellyStrength = int(
+            R.string.candidate_jelly_strength,
+            "candidate_jelly_strength",
+            100,
+            10,
+            200,
+            "%",
+            10
+        ) { candidateJellyEnabled.getValue() || candidateJellyMoveEnabled.getValue() }
+
+        val candidateJellyDuration = int(
+            R.string.candidate_jelly_duration,
+            "candidate_jelly_duration",
+            420,
+            150,
+            900,
+            "ms",
+            30
+        ) { candidateJellyEnabled.getValue() || candidateJellyMoveEnabled.getValue() }
 
         val itemPaddingVertical: ManagedPreference.PInt
         val itemPaddingHorizontal: ManagedPreference.PInt

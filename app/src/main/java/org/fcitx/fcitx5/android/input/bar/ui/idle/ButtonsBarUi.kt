@@ -57,6 +57,7 @@ class ButtonsBarUi(
 
     // Map to store button references by ID
     private val buttonMap = mutableMapOf<String, ToolButton>()
+    private val presses = ToolButton.PressTracker()
 
     /**
      * 语言切换按钮当前是否处于 ASCII mode。
@@ -77,6 +78,7 @@ class ButtonsBarUi(
     }
 
     private fun buildButtons() {
+        presses.clear()
         root.removeAllViews()
         buttonMap.clear()
         val scale = KawaiiBarComponent.resolveScale()
@@ -85,7 +87,8 @@ class ButtonsBarUi(
         // 用户只看得见 3 个——那正是这次要修的现象。
         val footprintDp = ToolbarMetrics.BUTTON_FOOTPRINT_DP
         buttons.forEach { config ->
-            val button = ToolButton(ctx, 0, theme)
+            val button = ToolButton(ctx, 0, theme, barStyle = true)
+            presses.watch(button)
             button.layoutParams = MarginLayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -194,7 +197,7 @@ class ButtonsBarUi(
                 button.setIconFromDrawable(iconInfo.drawable, tintWithTheme = iconInfo.tintWithTheme)
                 return true
             }
-            val textValue = IconThemeManager.resolveIcon(slot)
+            val textValue = IconThemeManager.resolveIconText(slot)
             if (textValue != null) {
                 button.setText(textValue)
                 return true
@@ -250,7 +253,7 @@ class ButtonsBarUi(
     fun getButton(buttonId: String): ToolButton? = buttonMap[buttonId]
 
     fun clearTransientPressState() {
-        buttonMap.values.forEach { it.clearTransientPressState() }
+        presses.clear()
     }
 
     fun setFloatingState(isFloating: Boolean) {

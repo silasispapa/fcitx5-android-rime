@@ -18,9 +18,14 @@ import org.fcitx.fcitx5.android.core.CapabilityFlags
 import org.fcitx.fcitx5.android.core.AuxBarAction
 import org.fcitx.fcitx5.android.core.FcitxEvent
 import org.fcitx.fcitx5.android.core.InputMethodEntry
+import org.fcitx.fcitx5.android.core.StrokeActionContext
+import org.fcitx.fcitx5.android.core.StrokeActionTarget
+import org.fcitx.fcitx5.android.core.StrokeFilterState
+import org.fcitx.fcitx5.android.core.StrokeOperation
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.input.bar.KawaiiBarComponent
 import org.fcitx.fcitx5.android.input.broadcast.InputBroadcastReceiver
+import org.fcitx.fcitx5.android.input.broadcast.PreeditEmptyStateComponent
 import org.fcitx.fcitx5.android.input.broadcast.ReturnKeyDrawableComponent
 import org.fcitx.fcitx5.android.data.theme.IconThemeManager
 import org.fcitx.fcitx5.android.input.dependency.fcitx
@@ -54,6 +59,7 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     private val popup: PopupComponent by manager.must()
     private val bar: KawaiiBarComponent by manager.must()
     private val returnKeyDrawable: ReturnKeyDrawableComponent by manager.must()
+    private val preeditState: PreeditEmptyStateComponent by manager.must()
     private val owningInputView by manager.inputView()
     private val viewTasks by lazy {
         val ownerService = service
@@ -112,11 +118,18 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
         val keyboard = when (name) {
             // Seed the instance with the current input method so its first layout pass already
             // resolves the custom layout instead of building the default one twice.
-            TextKeyboard.Name -> TextKeyboard(context, theme, TextKeyboard.ime)
-            NumberKeyboard.Name -> NumberKeyboard(context, theme)
+            TextKeyboard.Name -> org.fcitx.fcitx5.android.utils.P4ViewTiming.span("view.keyboard.construct", "TextKeyboard") {
+                TextKeyboard(context, theme, TextKeyboard.ime)
+            }
+            NumberKeyboard.Name -> org.fcitx.fcitx5.android.utils.P4ViewTiming.span("view.keyboard.construct", "NumberKeyboard") {
+                NumberKeyboard(context, theme)
+            }
             else -> return null
         }
         keyboards[name] = keyboard
+        keyboard.candidateFilterSourceListener = {
+            if (currentKeyboard === keyboard) applyAuxActions(lastAuxActions)
+        }
         return keyboard
     }
 
@@ -143,6 +156,34 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
 
     /** Most recent input panel data received via [onInputPanelUpdate]. */
     private var lastPanelData = FcitxEvent.InputPanelEvent.Data()
+    var candidateFilterSource: CandidateFilterSource = CandidateFilterSource()
+        private set
+    private var filterSourceInitialized = false
+    private var clearingStrokeContext: StrokeActionContext? = null
+    private val filterSourceListeners = linkedSetOf<() -> Unit>()
+
+    internal fun addCandidateFilterSourceListener(listener: () -> Unit) { filterSourceListeners += listener }
+    internal fun removeCandidateFilterSourceListener(listener: () -> Unit) { filterSourceListeners -= listener }
+
+    private fun syncCandidateFilterSource() {
+        val resolved = currentKeyboard?.candidateFilterSource ?: CandidateFilterSource()
+        val next = resolved.copy(owner = "$currentKeyboardName|${resolved.owner}")
+        if (filterSourceInitialized && candidateFilterSource == next) return
+        val changed = filterSourceInitialized
+        candidateFilterSource = next
+        filterSourceInitialized = true
+        if (changed) {
+            // CLEAR is enqueued only once for an epoch. The next epoch re-arms this gate.
+            val state = lastPanelData.stroke
+            if (state.available || state.sequence.isNotEmpty()) {
+                if (clearingStrokeContext != state.context) {
+                    clearingStrokeContext = state.context
+                    service.postStrokeAction(StrokeActionTarget(state.context, StrokeOperation.CLEAR))
+                }
+            }
+        }
+        filterSourceListeners.toList().forEach { it() }
+    }
     private var latchedLayerKey: String? = null
     private var oneShotLayerKey: String? = null
     private val layerHistory = ArrayDeque<String>()
@@ -282,6 +323,7 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
         when (it) {
             is KeyAction.LayoutSwitchAction -> switchLayout(it.act, fromUserKey = true)
             is KeyAction.LayerSwitchAction -> handleLayerSwitchAction(it)
+            is KeyAction.StrokeFilter -> service.postStrokeAction(it.target)
             is KeyAction.AuxBarTrigger -> {
                 it.target?.let(service::postCandidateTabAction)
             }
@@ -302,11 +344,14 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
         val startedAt = SystemClock.elapsedRealtime()
         // Make the current IME available before TextKeyboard's constructor builds its layout,
         // avoiding an initial default layout followed by an immediate custom-layout rebuild.
-        val currentIme = fcitx.runImmediately { inputMethodEntryCached }
+        val initialDisplayFrame = fcitx.runImmediately {
+            inputMethodEntryCached to inputPanelCached
+        }
+        val currentIme = initialDisplayFrame.first
         inputLifecycleTracker.resetInputMethod(currentIme)
         syncCurrentInputMethod(currentIme)
         keyboardView = context.frameLayout(R.id.keyboard_view)
-        attachLayout(TextKeyboard.Name)
+        attachLayout(TextKeyboard.Name, initialDisplayFrame)
         preloadFontsForKeyboard()
         Logx.i(LogTag.ColdStart, "KeyboardWindow.onCreateView duration=${SystemClock.elapsedRealtime() - startedAt}ms")
         return keyboardView
@@ -322,22 +367,33 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     }
 
     private fun attachLayout(target: String) {
+        attachLayout(target, null)
+    }
+
+    private fun attachLayout(
+        target: String,
+        initialDisplayFrame: Pair<InputMethodEntry, FcitxEvent.InputPanelEvent.Data>?
+    ) {
         currentKeyboardName = target
         // Publish the input method before creating/seeding the keyboard: getOrCreateKeyboard
         // may construct a fresh TextKeyboard whose first layout pass must already see the
         // freshest input method instead of a stale or absent companion mirror.
-        val attachIme = fcitx.runImmediately { inputMethodEntryCached }
+        val (attachIme, initialPanelData) = initialDisplayFrame ?: fcitx.runImmediately {
+            inputMethodEntryCached to inputPanelCached
+        }
         // Seed the panel snapshot once per attach (low frequency, unlike onCandidateUpdate)
         // so aux actions are correct even before the first InputPanelEvent arrives.
-        lastPanelData = fcitx.runImmediately { inputPanelCached }
+        lastPanelData = initialPanelData
         syncCurrentInputMethod(attachIme)
         getOrCreateKeyboard(target)?.let {
             it.keyActionListener = keyActionListener
             it.popupActionListener = popupActionListener
             it.auxBarListener = { scrollable, pinned ->
-                service.inputView?.updateAuxBar(
-                    (scrollable + pinned).filter { a -> !a.isSeparator }, keyActionListener
-                )
+                if (windowManager.isAttached(this) && currentKeyboard === it) {
+                    service.inputView?.updateAuxBar(
+                        (scrollable + pinned).filter { a -> !a.isSeparator }, keyActionListener
+                    )
+                }
             }
             keyboardView.apply { add(it, lParams(matchParent, matchParent)) }
             it.setTextScale(currentTextScale)
@@ -448,6 +504,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
                     if (notifyHeightChange) {
                         service.inputView?.onKeyboardHeightSourceChanged()
                     }
+                    if (windowManager.isAttached(this)) {
+                        notifyBarLayoutChanged()
+                    }
                     return@post
                 }
                 detachCurrentLayout()
@@ -503,9 +562,18 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     }
 
     private fun applyAuxActions(actions: List<AuxBarAction>) {
-        currentKeyboard?.updateAuxBarActions(actions)
+        syncCandidateFilterSource()
         val current = currentKeyboard
+        current?.updateStrokeFilter(lastPanelData.stroke, hasPreedit = !preeditEmpty)
+        current?.updateAuxBarActions(actions)
+        // Hidden KeyboardWindow still receives broadcasts; only expanded owns visible controls.
+        if (!windowManager.isAttached(this)) return
+        if (current?.auxBarPosition() == AuxBarPosition.AbovePreedit && current.showsStrokeControls) {
+            service.inputView?.updateStrokeAuxBar(lastPanelData.stroke) { service.postStrokeAction(it) }
+            return
+        }
         val fallbackToPreedit = noConfigAuxBarFallbackActive &&
+            current?.candidateFilterMode != CandidateFilterMode.STROKE &&
             currentKeyboardName == TextKeyboard.Name &&
             current?.auxBarPosition() == null
         if (fallbackToPreedit) {
@@ -689,6 +757,9 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
         noConfigAuxBarFallbackActive = false
         preeditEmpty = true
         candidateEmpty = true
+        lastPanelData = FcitxEvent.InputPanelEvent.Data()
+        clearingStrokeContext = null
+        keyboards.values.forEach { it.updateStrokeFilter(StrokeFilterState(), hasPreedit = false) }
         // Let updateCompositionState notify the active keyboard as well. Resetting
         // composingState directly can leave compose-aware keys in their old view.
         val inputClass = info.inputType and InputType.TYPE_MASK_CLASS
@@ -799,16 +870,22 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     }
 
     override fun onPreeditEmptyStateUpdate(empty: Boolean) {
+        val changed = preeditEmpty != empty
         preeditEmpty = empty
         updateCompositionState()
+        // Preedit can change while tabs/strokes stay identical (including inline preedit).
+        // Candidate-only suggestions and stale stroke availability must not keep filters up.
+        if (changed) applyAuxActions(lastAuxActions)
     }
 
     override fun onInputPanelUpdate(data: FcitxEvent.InputPanelEvent.Data) {
         // Keep the raw panel data: onCandidateUpdate re-derives aux actions from it, and
         // must not block on the fcitx thread to fetch it.
+        val previousStroke = lastPanelData.stroke
         lastPanelData = data
+        if (clearingStrokeContext != data.stroke.context) clearingStrokeContext = null
         val auxActions = parseAuxActions(data)
-        if (auxActions == lastAuxActions) return
+        if (auxActions == lastAuxActions && previousStroke == data.stroke) return
         lastAuxActions = auxActions
         applyAuxActions(auxActions)
     }
@@ -816,11 +893,11 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     override fun onCandidateUpdate(data: FcitxEvent.CandidateListEvent.Data) {
         candidateEmpty = data.candidates.isEmpty()
         updateCompositionState()
-        // Use the panel snapshot broadcast to us rather than
-        // `fcitx.runImmediately { inputPanelCached }`: runImmediately is runBlocking on the
-        // fcitx single-thread dispatcher, and this callback fires on every keystroke, so it
-        // stalled the main thread behind whatever fcitx was doing (dictionary lookups,
-        // config reloads) — visible as typing lag and, on slow devices, an ANR.
+        // Use the panel snapshot broadcast to us rather than re-reading inputPanelCached in this
+        // per-keystroke callback: the broadcast data stays in the same publication stream as the
+        // candidate update, while a fresh cache read can observe a newer panel publication. Before
+        // immediate reads were restricted to published state, this path could also wait behind
+        // owner work such as dictionary lookups/config reloads, visible as typing lag or an ANR.
         val auxActions = parseAuxActions(lastPanelData)
         if (auxActions != lastAuxActions) {
             lastAuxActions = auxActions
@@ -829,14 +906,17 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
     }
 
     override fun onAttached() {
+        preeditEmpty = preeditState.isEmpty
         IconThemeManager.addOnChangedListener(iconThemeListener)
         currentKeyboard?.let {
             it.keyActionListener = keyActionListener
             it.popupActionListener = popupActionListener
             it.auxBarListener = { scrollable, pinned ->
-                service.inputView?.updateAuxBar(
-                    (scrollable + pinned).filter { a -> !a.isSeparator }, keyActionListener
-                )
+                if (windowManager.isAttached(this) && currentKeyboard === it) {
+                    service.inputView?.updateAuxBar(
+                        (scrollable + pinned).filter { a -> !a.isSeparator }, keyActionListener
+                    )
+                }
             }
             it.onAttach()
         }
@@ -845,6 +925,14 @@ class KeyboardWindow : InputWindow.SimpleInputWindow<KeyboardWindow>(KeyboardWin
         applyAuxActions(lastAuxActions)
         notifyBarLayoutChanged()
         service.inputView?.requestBlurRefresh(retryFrames = 8)
+    }
+
+    override fun onWindowAttached(window: InputWindow) {
+        if (window === this && windowManager.isAttached(this)) {
+            // InputWindowManager publishes currentWindow after onAttached(). Replay external
+            // AbovePreedit controls now that their visibility/ownership guard can succeed.
+            applyAuxActions(lastAuxActions)
+        }
     }
 
     override fun beforeAttached() {

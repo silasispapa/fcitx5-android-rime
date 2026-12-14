@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="text_keyboard_layout_candidate_filter_mode">候选筛选方式</string>
+    <string name="text_keyboard_layout_candidate_filter_pinyin">拼音</string>
+    <string name="text_keyboard_layout_candidate_filter_stroke">笔画</string>
+</resources>
