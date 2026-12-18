@@ -481,13 +481,18 @@ class UpdateCheckActivity : SettingsUiActivity() {
         // ESCAPE is required for the backslashes from escapeLikeLiteral to be treated as escapes
         // rather than literal characters.
         val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? OR " +
+            "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? ESCAPE '\\' OR " +
             "${MediaStore.Downloads.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
         val likePattern = if (dot > 0) {
             "${escapeLikeLiteral(asset.name.substring(0, dot))}%(%)${escapeLikeLiteral(asset.name.substring(dot))}"
         } else {
             escapeLikeLiteral(asset.name)
         }
-        val selectionArgs = arrayOf(asset.name, likePattern)
+        // Also matches the "name-<uuid>.ext" names from UpdateDownloadStore.destinationName.
+        val suffixedPattern = if (dot > 0) {
+            "${escapeLikeLiteral(asset.name.substring(0, dot))}-%${escapeLikeLiteral(asset.name.substring(dot))}"
+        } else likePattern
+        val selectionArgs = arrayOf(asset.name, likePattern, suffixedPattern)
         val sortOrder = "${MediaStore.Downloads.DATE_MODIFIED} DESC"
         contentResolver.query(base, projection, selection, selectionArgs, sortOrder)?.use { c ->
             val idIdx = c.getColumnIndex(MediaStore.Downloads._ID)

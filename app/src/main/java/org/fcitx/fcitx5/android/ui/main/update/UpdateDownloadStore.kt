@@ -59,7 +59,10 @@ internal object UpdateDownloadStore {
             manager.query(DownloadManager.Query().setFilterById(id))?.use { cursor ->
                 if (!cursor.moveToFirst()) return null
                 if (cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) != DownloadManager.STATUS_SUCCESSFUL) return null
-                if (cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)) != record.asset.name) return null
+                val title = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)).orEmpty()
+                val file = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI))
+                    ?.let { Uri.parse(it).lastPathSegment }.orEmpty()
+                if (title != record.asset.name && !downloadNameMatchesAsset(file, record.asset.name)) return null
                 return manager.getUriForDownloadedFile(id)
             }
             return null
@@ -169,6 +172,8 @@ internal fun downloadNameMatchesAsset(displayName: String, assetName: String): B
     if (displayName == assetName) return true
     val dot = assetName.lastIndexOf('.')
     if (dot <= 0) return false
-    return Regex("^${Regex.escape(assetName.substring(0, dot))} ?\\([0-9]+\\)${Regex.escape(assetName.substring(dot))}$")
+    // [UpdateDownloadStore.destinationName] appends "-" and the first 12 UUID characters;
+    // DownloadManager or MediaStore may still add " (n)" on a collision.
+    return Regex("^${Regex.escape(assetName.substring(0, dot))}(-[0-9a-f]{8}-[0-9a-f]{3})?( ?\\([0-9]+\\))?${Regex.escape(assetName.substring(dot))}$")
         .matches(displayName)
 }

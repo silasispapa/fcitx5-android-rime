@@ -100,6 +100,10 @@ class UpdateDownloadStoreTest {
         for (name in listOf("direct.apk", "direct(1).apk", "direct (2).apk")) assertTrue(downloadNameMatchesAsset(name, "direct.apk"))
         for (name in listOf("directX.apk", "direct (x).apk", "direct (1).apk.zip", "indirect.apk")) assertFalse(downloadNameMatchesAsset(name, "direct.apk"))
         val first = UpdateDownloadStore.destinationName("direct.apk")
+        assertTrue(downloadNameMatchesAsset(first, "direct.apk"))
+        assertTrue(downloadNameMatchesAsset("direct-0123abcd-4ef (1).apk", "direct.apk"))
+        assertFalse(downloadNameMatchesAsset("direct-0123abcd-4ef.apk", "other.apk"))
+        assertFalse(downloadNameMatchesAsset("direct-notauuid.apk", "direct.apk"))
         assertNotEquals(first, UpdateDownloadStore.destinationName("direct.apk"))
         assertTrue(first.startsWith("direct-") && first.endsWith(".apk"))
     }
