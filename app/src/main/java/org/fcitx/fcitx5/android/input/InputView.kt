@@ -3183,7 +3183,7 @@ class InputView(
 
     val keyboardView: View
 
-    internal fun showKeyEffect(key: KeyView) {
+    internal fun showKeyEffect(key: View) {
         if (!key.isAttachedToWindow || !windowManager.view.isShown || !service.canShowTypingEffects()) return
         val prefs = ThemeManager.prefs
         val style = prefs.keyEffectStyle.getValue()
@@ -3685,16 +3685,13 @@ class InputView(
     }
 
     override fun onStartHandleFcitxEvent() {
-        val (inputPanelData, inputMethodEntry, statusAreaActions) = fcitx.runImmediately {
-            Triple(inputPanelCached, inputMethodEntryCached, statusAreaActionsCached)
-        }
-        arrayOf(
-            FcitxEvent.InputPanelEvent(inputPanelData),
-            FcitxEvent.IMChangeEvent(inputMethodEntry),
-            FcitxEvent.StatusAreaEvent(
-                FcitxEvent.StatusAreaEvent.Data(statusAreaActions, inputMethodEntry)
-            )
-        ).forEach { handleFcitxEvent(it) }
+        val frame = captureDisplayFrame()
+        preeditEmptyState.updatePreeditEmptyState(frame.clientPreedit, frame.inputPanel.preedit)
+        broadcaster.onInputPanelUpdate(frame.inputPanel)
+        val candidates = frame.candidateEvent ?: FcitxEvent.PagedCandidateEvent(FcitxEvent.PagedCandidateEvent.Data.Empty)
+        handleFcitxEvent(candidates)
+        broadcaster.onImeUpdate(frame.inputMethodEntry)
+        broadcaster.onStatusAreaUpdate(frame.statusAreaActions)
     }
 
     override fun handleFcitxEvent(it: FcitxEvent<*>) {
@@ -3820,6 +3817,10 @@ class InputView(
     }
 
     internal fun executeButtonAction(actionId: String) {
+        if (actionId.startsWith(org.fcitx.fcitx5.android.input.popup.FOLDER_PREFIX)) {
+            kawaiiBar.openFolder(actionId.removePrefix(org.fcitx.fcitx5.android.input.popup.FOLDER_PREFIX))
+            return
+        }
         ButtonAction.fromId(actionId)?.execute(
             context = context,
             service = service,

@@ -4,6 +4,8 @@
  */
 package org.fcitx.fcitx5.android.ui.main
 
+import org.fcitx.fcitx5.android.input.popup.PopupProfiles
+import org.fcitx.fcitx5.android.input.popup.PopupComponent
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
@@ -88,12 +90,10 @@ class ShareReceiveManager(
         data class ThemeJson(val decoded: ThemeQrTransferCodec.DecodedTheme) : DetectionResult
         data class ThemeZip(val zipFile: File, val decodedTheme: Theme.Custom) : DetectionResult
         data class LayoutJson(
-            val parsed: Map<String, List<List<Map<String, Any?>>>>,
-            val profile: String?,
-            val heightOverrides: Map<String, Int>,
-            val heightOverridesLandscape: Map<String, Int>
+            val dataManager: LayoutDataManager,
+            val profile: String?
         ) : DetectionResult
-        data class PopupJson(val parsed: Map<String, List<String>>) : DetectionResult
+        data class PopupJson(val parsed: JsonObject) : DetectionResult
         data class IconThemeJson(val theme: IconTheme) : DetectionResult
         data class IconThemeZip(val zipFile: File, val decodedTheme: IconTheme) : DetectionResult
     }
@@ -286,10 +286,8 @@ class ShareReceiveManager(
         if (!confirmed) return
         withContext(Dispatchers.IO) {
             file.parentFile?.mkdirs()
-            val jsonElement = JsonObject(parsed.toSortedMap().mapValues { (_, value) ->
-                JsonArray(value.map { JsonPrimitive(it) })
-            })
-            file.writeText(json.encodeToString(jsonElement) + "\n")
+            org.fcitx.fcitx5.android.utils.FileUtil.writeAtomically(file, json.encodeToString(parsed) + "\n")
+            PopupComponent.invalidatePopupPresetCache()
         }
         ConfigProviders.ensureWatching()
         showMessage(activity.getString(R.string.share_receive_popup_imported)) {
@@ -311,17 +309,7 @@ class ShareReceiveManager(
         val label = normalizedProfile.ifBlank { UserConfigFiles.DEFAULT_TEXT_KEYBOARD_LAYOUT_PROFILE }
         val confirmed = confirmImportOverwrite(activity.getString(R.string.share_receive_layout_overwrite_message, label))
         if (!confirmed) return
-        val dataManager = LayoutDataManager(activity)
-        layout.parsed.toSortedMap().forEach { (key, value) ->
-            dataManager.entries[key] = value.map { row ->
-                row.map { cell -> cell.toMutableMap() }.toMutableList()
-            }.toMutableList()
-        }
-        dataManager.layoutHeightPercentOverrides.clear()
-        dataManager.layoutHeightPercentOverrides.putAll(layout.heightOverrides)
-        dataManager.layoutHeightPercentOverridesLandscape.clear()
-        dataManager.layoutHeightPercentOverridesLandscape.putAll(layout.heightOverridesLandscape)
-        val saved = withContext(Dispatchers.IO) { dataManager.saveToFile(targetFile) }
+        val saved = withContext(Dispatchers.IO) { layout.dataManager.saveToFile(targetFile) }
         check(saved) { activity.getString(R.string.text_keyboard_layout_save_failed) }
         ConfigProviders.ensureWatching()
         val currentProfile = AppPrefs.getInstance().keyboard.textKeyboardLayoutProfile.getValue()
@@ -650,14 +638,10 @@ class ShareReceiveManager(
             ?.let(UserConfigFiles::normalizeTextKeyboardLayoutProfile)
             ?: fallbackProfile
         val dataManager = LayoutDataManager(activity)
-        val parsed = dataManager.parseJsonText(content.jsonText, "share-import", fallbackToDefault = false)
-        check(parsed.isNotEmpty()) { activity.getString(R.string.share_receive_target_not_supported) }
-        return DetectionResult.LayoutJson(
-            parsed = parsed,
-            profile = profile,
-            heightOverrides = dataManager.latestParsedLayoutHeightPercentOverrides(),
-            heightOverridesLandscape = dataManager.latestParsedLayoutHeightPercentOverridesLandscape()
-        )
+        check(dataManager.loadSharedLayout(content.jsonText)) {
+            activity.getString(R.string.share_receive_target_not_supported)
+        }
+        return DetectionResult.LayoutJson(dataManager, profile)
     }
 
     private suspend fun decodeTextOrQrFromUri(uri: Uri): DecodedContent {
@@ -704,17 +688,10 @@ class ShareReceiveManager(
         }
     }
 
-    private fun parsePopupJson(jsonText: String): Map<String, List<String>> {
-        val parsed = json.parseToJsonElement(jsonText).jsonObject.mapValues { (_, value) ->
-            val arr = value.jsonArray
-            val items = arr.map { it.jsonPrimitive.contentOrNull?.trim() }
-            require(items.none { it == null }) { "Invalid popup entry payload" }
-            items.filterNotNull().filter { it.isNotEmpty() }
-        }
-        check(parsed.isNotEmpty() && parsed.values.any { it.isNotEmpty() }) {
-            activity.getString(R.string.share_receive_target_not_supported)
-        }
-        return parsed
+    private fun parsePopupJson(jsonText: String): JsonObject {
+        val profiles = PopupProfiles.validate(json.parseToJsonElement(jsonText).jsonObject)
+        require(profiles.names.isNotEmpty()) { activity.getString(R.string.share_receive_target_not_supported) }
+        return profiles.document
     }
 
     private suspend fun detectForIconTheme(source: SourcePayload): DetectionResult {

@@ -227,6 +227,8 @@ extern "C" JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void*) {
 #ifdef DIRECT_RIME_HAS_LOG_HANDLER
     env->DeleteGlobalRef(nativeLogClass);
     nativeLogClass = nullptr;
+    persistLog = nullptr;
+    logVm = nullptr;
 #endif
     env->DeleteGlobalRef(snapshotClass);
     env->DeleteGlobalRef(stringArrayClass);
@@ -327,8 +329,8 @@ extern "C" JNIEXPORT jobject JNICALL JNI_METHOD(begin)(JNIEnv* env, jobject, jlo
     try { return snapshot(env, instance().begin(generation, string(env, program))); }
     catch (const std::exception& e) { error(env, e); return nullptr; }
 }
-extern "C" JNIEXPORT jobject JNICALL JNI_METHOD(beginInput)(JNIEnv* env, jobject, jlong generation, jstring program, jboolean noLearning, jboolean reuseAcrossApps) {
-    try { return snapshot(env, instance().begin(generation, string(env, program), noLearning, reuseAcrossApps)); }
+extern "C" JNIEXPORT jobject JNICALL JNI_METHOD(beginInput)(JNIEnv* env, jobject, jlong generation, jstring program, jboolean noLearning, jboolean reuseAcrossApps, jboolean resetAscii) {
+    try { return snapshot(env, instance().begin(generation, string(env, program), noLearning, reuseAcrossApps, resetAscii)); }
     catch (const std::exception& e) { error(env, e); return nullptr; }
 }
 extern "C" JNIEXPORT jlongArray JNICALL JNI_METHOD(sessionStats)(JNIEnv* env, jobject) {

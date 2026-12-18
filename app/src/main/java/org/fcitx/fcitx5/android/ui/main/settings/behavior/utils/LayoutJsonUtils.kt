@@ -8,6 +8,9 @@ import android.util.Log
 import kotlinx.serialization.json.*
 import org.fcitx.fcitx5.android.input.keyboard.*
 import org.fcitx.fcitx5.android.input.keyboard.AuxBarConfig
+import org.fcitx.fcitx5.android.input.voice.js.JsAppCommand
+import org.fcitx.fcitx5.android.input.action.ButtonAction
+import org.fcitx.fcitx5.android.input.popup.FOLDER_PREFIX
 import org.fcitx.fcitx5.android.core.FcitxKeyMapping
 import org.fcitx.fcitx5.android.data.theme.ThemePrefs
 import org.fcitx.fcitx5.android.utils.ColorLiteral
@@ -39,6 +42,59 @@ object LayoutJsonUtils {
         val meta = (layoutElement as? JsonObject)?.get("__meta__") as? JsonObject
         return CandidateFilterMode.fromValue((meta?.get(CANDIDATE_FILTER_MODE_KEY) as? JsonPrimitive)?.contentOrNull)
     }
+
+    /** Missing/invalid t9 means unset, never migration from the legacy aux_bar.keys. */
+    fun readAuxBarT9Config(auxBar: JsonObject): AuxBarT9Config? {
+        val t9 = auxBar["t9"] as? JsonObject ?: return null
+        val symbols = (t9["symbols"] as? JsonArray)?.mapNotNull { element ->
+            (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?.trim()?.takeIf { it.isNotEmpty() }
+        } ?: AuxBarT9Config.DEFAULT_SYMBOLS
+        val backgroundColor = (t9["background_color"] as? JsonPrimitive)
+            ?.takeUnless { it.isString }?.intOrNull
+        val backgroundColorRef = (t9["background_color_ref"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val textColor = (t9["text_color"] as? JsonPrimitive)
+            ?.takeUnless { it.isString }?.intOrNull
+        val textColorRef = (t9["text_color_ref"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val shadowColor = (t9["shadow_color"] as? JsonPrimitive)
+            ?.takeUnless { it.isString }?.intOrNull
+        val shadowColorRef = (t9["shadow_color_ref"] as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
+        val keys = (t9["keys"] as? JsonArray)?.let { array ->
+            // Filter invalid elements before the generic row parser (including its log path).
+            parseLayoutRows(JsonArray(listOf(JsonArray(array.filterIsInstance<JsonObject>()))))
+                .firstOrNull()
+        } ?: emptyList()
+        return AuxBarT9Config(
+            symbols, backgroundColor, keys, backgroundColorRef,
+            textColor, textColorRef, shadowColor, shadowColorRef
+        ).immutableCopy()
+    }
+
+    /** Always write both lists, including explicit empties, and preserve transparent Int 0. */
+    fun auxBarT9ConfigToJson(config: AuxBarT9Config): JsonObject = JsonObject(
+        linkedMapOf<String, JsonElement>(
+            "symbols" to JsonArray(config.symbols.map(::JsonPrimitive)),
+            "background_color" to (config.backgroundColor?.let(::JsonPrimitive) ?: JsonNull),
+            "keys" to JsonArray(config.keys.map { key ->
+                JsonObject(key.mapValues { (_, value) -> convertToJsonProperty(value) })
+            })
+        ).apply {
+            config.backgroundColorRef?.takeIf { it.isNotBlank() }?.let {
+                put("background_color_ref", JsonPrimitive(it))
+            }
+            config.textColor?.let { put("text_color", JsonPrimitive(it)) }
+            config.textColorRef?.takeIf { it.isNotBlank() }?.let {
+                put("text_color_ref", JsonPrimitive(it))
+            }
+            config.shadowColor?.let { put("shadow_color", JsonPrimitive(it)) }
+            config.shadowColorRef?.takeIf { it.isNotBlank() }?.let {
+                put("shadow_color_ref", JsonPrimitive(it))
+            }
+        }
+    )
 
     /** Presence matters: explicit null/invalid values reset to pinyin instead of inheriting. */
     fun hasCandidateFilterMode(layoutElement: JsonElement?): Boolean =
@@ -417,8 +473,51 @@ object LayoutJsonUtils {
      * @return 解析后的 KeyJson，如果 type 缺失则返回 null
      */
     fun parseKeyJson(obj: JsonObject): KeyJson? {
-        return parseKeyJsonInternal(obj, allowComposeOverride = true)
+        return parseKeyJsonInternal(normalizeGestureKey(obj), allowComposeOverride = true)
     }
+
+    private val gestureSlots = listOf("tap", "longPress", "swipe", "swipeUp", "swipeDown")
+
+    // Import the gesture portion of a Foxy key into the same slots the layout editor saves.
+    private fun normalizeGestureKey(key: JsonObject, allowCompose: Boolean = true): JsonObject {
+        if ("ref" !in key && "composeOverride" !in key && gestureSlots.none { it in key }) return key
+        val fields = key.toMutableMap()
+        if ("type" !in key && (key["ref"] as? JsonPrimitive)?.contentOrNull == "rime.KP_Enter") {
+            fields["type"] = JsonPrimitive("ReturnKey")
+            (fields.remove("override") as? JsonObject)?.forEach { (name, value) -> fields.putIfAbsent(name, value) }
+            fields.remove("ref")
+        }
+        val swipe = fields["swipe"] as? JsonObject
+        if (swipe != null && ("up" in swipe || "down" in swipe)) {
+            fields.remove("swipe")
+            (swipe["up"] as? JsonObject)?.let { fields.putIfAbsent("swipeUp", it) }
+            (swipe["down"] as? JsonObject)?.let { fields.putIfAbsent("swipeDown", it) }
+        }
+        for (slot in gestureSlots) {
+            val action = fields[slot] as? JsonObject ?: continue
+            if ("popupKey" in action) {
+                require(slot == "longPress" && action.size == 1)
+                continue
+            }
+            if (slot != "tap") (action["label"] as? JsonPrimitive)?.takeIf { it.isString }?.let {
+                fields.putIfAbsent("${slot}Label", it)
+            }
+            if (isCommandAction(action)) fields[slot] = macroActionToJson(parseMacroAction(action))
+        }
+        if (allowCompose) (fields["composeOverride"] as? JsonObject)?.let {
+            fields["composeOverride"] = normalizeGestureKey(it, allowCompose = false)
+        }
+        return JsonObject(fields)
+    }
+
+    private fun JsonObject.stringValue(key: String) = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun isCommandAction(action: JsonObject): Boolean = "actions" in action || "command" in action ||
+        (action["type"] as? JsonPrimitive)?.contentOrNull == "app" ||
+        (action["macro"] as? JsonArray)?.any { step ->
+            step is JsonObject && ("command" in step ||
+                (step.stringValue("type") == "app" && step.stringValue("id").isNullOrBlank()))
+        } == true
 
     private fun parseKeyJsonInternal(
         obj: JsonObject,
@@ -441,6 +540,11 @@ object LayoutJsonUtils {
         val independentColor = if (isComposeOverride) {
             obj["independentColor"]?.jsonPrimitive?.booleanOrNull
         } else null
+        val longPress = obj["longPress"] as? JsonObject
+        val popupKey = longPress?.stringValue("popupKey")
+        if (longPress != null && "popupKey" in longPress) {
+            require(!popupKey.isNullOrBlank() && longPress.size == 1 && type != "PlaceholderKey")
+        }
         return KeyJson(
             type = type,
             modifier = (obj["modifier"] as? JsonPrimitive)?.contentOrNull,
@@ -478,7 +582,8 @@ object LayoutJsonUtils {
             swipeUp = obj["swipeUp"]?.jsonObject?.let { parseMacroAction(it) },
             swipeDown = obj["swipeDown"]?.jsonObject?.let { parseMacroAction(it) },
             swipe = obj["swipe"]?.jsonObject?.let { parseMacroAction(it) },
-            longPress = obj["longPress"]?.jsonObject?.let { parseMacroAction(it) },
+            popupKey = popupKey,
+            longPress = longPress?.takeIf { popupKey == null }?.let { parseMacroAction(it) },
             independentColor = independentColor,
             iconSlot = obj["iconSlot"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
             composeOverride = composeOverride
@@ -525,7 +630,27 @@ object LayoutJsonUtils {
             "tap" -> MacroStep.Tap(obj["keys"]?.jsonArray?.map { parseKeyRef(it.jsonObject) } ?: emptyList())
             "text" -> MacroStep.Text(obj["text"]?.jsonPrimitive?.content ?: "")
             "edit" -> MacroStep.Edit(obj["action"]?.jsonPrimitive?.content ?: "copy")
-            "app" -> MacroStep.AppAction(obj["id"]?.jsonPrimitive?.content ?: "theme")
+            "app" -> {
+                val id = obj.stringValue("id")
+                val command = obj.stringValue("command")
+                when {
+                    !id.isNullOrBlank() -> MacroStep.AppAction(id)
+                    command == "select_all" -> MacroStep.Edit("selectAll")
+                    command == "copy" || command == "cut" || command == "paste" -> MacroStep.Edit(command)
+                    command == "expand_toolbar" || command == "toggle_toolbar_container" -> {
+                        val container = obj.stringValue("container") ?: (obj["args"] as? JsonObject)?.stringValue("container")
+                        if (container == null && command == "expand_toolbar" && "container" !in obj && "args" !in obj) {
+                            MacroStep.AppAction("more")
+                        } else {
+                            require(!container.isNullOrBlank())
+                            MacroStep.AppAction(FOLDER_PREFIX + container)
+                        }
+                    }
+                    command != null && ButtonAction.fromId(command) != null -> MacroStep.AppAction(command)
+                    command != null && JsAppCommand.parse(command) != null -> MacroStep.AppAction(command)
+                    else -> throw IllegalArgumentException("Missing or unsupported app command")
+                }
+            }
             "layer" -> MacroStep.LayerSwitch(
                 mode = parseLayerSwitchMode(obj["mode"]?.jsonPrimitive?.content),
                 target = obj["target"]?.jsonPrimitive?.content ?: ""
@@ -564,6 +689,16 @@ object LayoutJsonUtils {
      * @return 解析后的 MacroAction
      */
     fun parseMacroAction(obj: JsonObject): MacroAction {
+        if (isCommandAction(obj)) {
+            // A partially imported chain could select text even though its consumer is invalid.
+            return runCatching {
+                val steps = (obj["macro"] ?: obj["actions"])?.jsonArray ?: listOf(obj)
+                MacroAction(steps.map { parseMacroStep(it.jsonObject) })
+            }.getOrElse {
+                Log.w(TAG, "Ignoring invalid gesture action")
+                MacroAction(emptyList())
+            }
+        }
         // parseMacroStep/parseKeyRef throw on malformed input. This function is on the
         // runtime keyboard path (parseKeyJsonArray -> parseKeyJson -> here), so a single
         // bad step must not take down the whole layout: drop it and log instead.
@@ -579,10 +714,9 @@ object LayoutJsonUtils {
      * 解析一行按键数据。
      *
      * @param rowArray 包含按键的 JSON 数组
-     * @param showLangSwitch 是否显示语言切换键（用于过滤 LanguageKey）
      * @return 解析后的 KeyJson 列表
      */
-    fun parseKeyJsonArray(rowArray: JsonArray, showLangSwitch: Boolean = true): List<KeyJson> {
+    fun parseKeyJsonArray(rowArray: JsonArray): List<KeyJson> {
         val splitRowDisabled = (rowArray.firstOrNull() as? JsonObject)
             ?.get("splitRowDisabled")?.jsonPrimitive?.booleanOrNull == true
         val keys = rowArray.mapNotNull { element ->
@@ -593,15 +727,10 @@ object LayoutJsonUtils {
                 Log.w(TAG, "Skipping non-object key element: " + element::class.simpleName)
                 return@mapNotNull null
             }
-            val type = obj["type"]?.jsonPrimitive?.content ?: ""
-            // 如果 showLangSwitch 为 false，跳过 LanguageKey
-            if (type == "LanguageKey" && !showLangSwitch) {
-                return@mapNotNull null
-            }
             parseKeyJson(obj)
         }
-        // A hidden LanguageKey can be the first serialized key. Promote its row marker to the
-        // first visible key so filtering the key does not re-enable splitting for the row.
+        // A malformed first serialized key can be skipped. Promote its row marker to the first
+        // parsed key so dropping that entry does not re-enable splitting for the row.
         return if (splitRowDisabled && keys.isNotEmpty()) {
             keys.toMutableList().apply { this[0] = this[0].copy(splitRowDisabled = true) }
         } else {
@@ -628,7 +757,7 @@ object LayoutJsonUtils {
                     continue
                 }
 
-                val keyJson = rowElement
+                val keyJson = normalizeGestureKey(rowElement)
                 val keyMap = mutableMapOf<String, Any?>()
                 keyJson.entries.forEach { (key, value) ->
                     keyMap[key] = normalizeKeyValue(key, toAny(value))
@@ -968,6 +1097,7 @@ object LayoutJsonUtils {
          val swipeDown: MacroAction? = null,
          val swipe: MacroAction? = null,  // 旧版单一划动宏
         val longPress: MacroAction? = null,  // MacroKey 使用
+        val popupKey: String? = null,
         val independentColor: Boolean? = null,
         val rowHeightPercent: Float? = null,
         /** 分体键盘的手动分界：本键之后把这一行断开（见 `KeyDef.splitAfter`）。 */
@@ -1195,6 +1325,7 @@ object LayoutJsonUtils {
             json["splitRowDisabled"] = true
         }
         keyDef.iconSlotOverride?.let { json["iconSlot"] = it }
+        keyDef.popupKey?.let { json["longPress"] = mapOf("popupKey" to it) }
 
         return json
     }
@@ -1552,6 +1683,7 @@ object LayoutJsonUtils {
             else -> SpaceKey() // Fallback
         }
         keyDef.rowHeightPercent = key.rowHeightPercent?.takeIf { it in 1f..100f }
+        keyDef.popupKey = key.popupKey
         keyDef.appearance.activeBackgroundColor = key.activeBackgroundColor
         keyDef.appearance.activeBackgroundColorMonet = key.activeBackgroundColorMonet
         keyDef.appearance.activeTextColor = key.activeTextColor
@@ -1607,11 +1739,12 @@ object LayoutJsonUtils {
             // Only the independent map represents field presence: an effective inherited
             // value on AuxBarConfig must not become an accidental child override.
             val filterMode = layoutCandidateFilterModes[overrideKey]
-            if (portrait == null && landscape == null && auxBarConfig == null && filterMode == null) return null
+            if (portrait == null && landscape == null && overrideKey !in layoutAuxBarConfigs && filterMode == null) return null
             val meta = mutableMapOf<String, JsonElement>()
             filterMode?.let { meta[CANDIDATE_FILTER_MODE_KEY] = JsonPrimitive(it.value) }
             portrait?.let { meta["keyboard_height_percent"] = JsonPrimitive(it) }
             landscape?.let { meta["keyboard_height_percent_landscape"] = JsonPrimitive(it) }
+            if (overrideKey in layoutAuxBarConfigs && auxBarConfig == null) meta["aux_bar"] = JsonNull
             auxBarConfig?.let { config ->
                 val posStr = when (config.position) {
                     AuxBarPosition.Top -> "top"
@@ -1629,6 +1762,7 @@ object LayoutJsonUtils {
                     auxBarObj["tab_visible_count"] = JsonPrimitive(config.tabVisibleCount)
                 }
                 if (config.pinLastKey) auxBarObj["pin_last_key"] = JsonPrimitive(true)
+                config.t9?.let { auxBarObj["t9"] = auxBarT9ConfigToJson(it) }
                 layoutAuxBarKeys[overrideKey]?.takeIf { it.isNotEmpty() }?.let { keys ->
                     auxBarObj["keys"] = JsonArray(keys.map { keyMap ->
                         JsonObject(
@@ -1706,7 +1840,7 @@ object LayoutJsonUtils {
 
         // A mode-only child deliberately has no rows: runtime keeps its normal row fallback.
         // Keep these owners rather than fabricating an empty (invalid) keyboard arrangement.
-        layoutCandidateFilterModes.keys.forEach { key ->
+        (layoutCandidateFilterModes.keys + layoutAuxBarConfigs.keys).forEach { key ->
             val identity = parseEntryKey(key) ?: return@forEach
             if (identity.isSplit) return@forEach
             val bucket = buckets.getOrPut(identity.layoutName) { Bucket() }

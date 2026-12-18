@@ -151,6 +151,9 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
     private var appliedNoLearning: Boolean? = null
     private var bindingKeys = 0
     private var bindingSelections = 0
+    // Written on the owner, read on the caller's dispatcher (select() evaluates its argument
+    // before entering the owner).
+    @Volatile
     private var pagingMode = 1
     private var schemas = emptyList<Pair<String, String>>()
     private var optionRows = emptyList<List<String>>()
@@ -237,6 +240,7 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
     override val statusAreaActionsCached get() = publicationState.statusAreaActionsCached
     override val clientPreeditCached get() = publicationState.clientPreeditCached
     override val inputPanelCached get() = publicationState.inputPanelCached
+    override val candidateEventCached get() = publicationState.lastCandidateEvent
 
     override fun frontendPublicationFrame() = publicationState.publicationFrame()
 
@@ -372,6 +376,9 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
     private fun useSingleRimeSession(): Boolean =
         !AppPrefs.isInitialized() || AppPrefs.getInstance().keyboard.useSingleRimeSession.getValue()
 
+    private fun startInChineseMode(): Boolean =
+        AppPrefs.isInitialized() && AppPrefs.getInstance().keyboard.startInChineseMode.getValue()
+
     private fun forwardsKeysDirectly(): Boolean = directBootMode ||
         flags.flags and CapabilityFlag.Disable.flag != 0UL || passwordBlocksIme()
 
@@ -411,7 +418,9 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
         val details = interactivePriority.run {
             val before = Native.sessionStats()
             val beginAt = SystemClock.elapsedRealtimeNanos()
-            val result = Native.beginInput(generation, program, noLearning, useSingleRimeSession())
+            val result = Native.beginInput(
+                generation, program, noLearning, useSingleRimeSession(), startInChineseMode()
+            )
             val beginDone = SystemClock.elapsedRealtimeNanos()
             val beginTiming = if (BuildConfig.INPUT_DIAGNOSTICS) Native.operationTiming() else null
             // Rime already applies saved options, schema resets and its schema-selection
@@ -495,7 +504,9 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
         val directInput = forwardsKeysDirectly()
         // Keep the new revision for subsequent selection, but avoid repacking unchanged UI arrays.
         // A handled release can invalidate lazy candidate tails even if the visible page is equal.
-        if (release && value.isUnchangedRelease(previous)) return
+        // The native presentation may be identical for two different command prefixes.
+        val symbolMode = t9SymbolMode(value)
+        if (release && value.isUnchangedRelease(previous) && symbolMode == inputPanelCached.wanxiangSymbolMode) return
         val newSession = publicationState.isNewSession(value.generation)
         val modeChanged = !newSession && previous?.ready == true && value.ready &&
             (previous.schema != value.schema || previous.ascii != value.ascii)
@@ -521,6 +532,7 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
             statusHints.text,
             startupError,
             statusHints.id,
+            wanxiangSymbolMode = symbolMode,
         )
         val batch = publicationState.buildBatch(
             value, previous, client, panel, entry(value), pagingMode, optionsChanged,
@@ -564,7 +576,7 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
             context.getString(R.string.direct_rime_ime_name))
     }
     private fun showUnavailable(message: String) {
-        events.offer(publicationState.showUnavailable(message))
+        events.offer(publicationState.showUnavailable(message, inputSession))
     }
 
     override suspend fun sendKey(sym: Int, states: UInt, code: Int, up: Boolean, timestamp: Int) {
@@ -658,6 +670,41 @@ class DirectRimeBackend(context: Context) : InputEngine, FrontendPublicationSnap
     override suspend fun selectGlobal(idx: Int) = idx >= 0 && performAction(11, idx)?.ready == true
     override suspend fun selectCandidateIfCurrent(idx: Int, global: Boolean, expected: CandidateActionContext) =
         idx >= 0 && performAction(if (global) 11 else 1, idx, expected)?.ready == true
+    // Confined to the Rime owner. Do not retain the raw input or send it to the UI.
+    private var trackingT9Symbols = false
+
+    // The panel and a symbol tap are independent consumers of the same private input.
+    private fun canReadT9Input(value: Snapshot): Boolean =
+        started && !maintenance && value.generation == inputSession && value.ready &&
+            !value.ascii && !bypassesRime() && appliedNoLearning != true &&
+            flags.flags and CapabilityFlag.PasswordOrSensitive.flag == 0UL &&
+            DirectRimeCandidateSequence.isWanxiangSchema(value.schema)
+
+    private fun t9SymbolMode(value: Snapshot): Boolean {
+        if (!trackingT9Symbols || (value.preedit.isEmpty() && value.tabs.isEmpty()) ||
+            !canReadT9Input(value)) return false
+        return DirectRimePresentation.isSymbolCommand(Native.rawInput(value.generation, value.revision)?.text)
+    }
+
+    override suspend fun setT9SymbolTracking(enabled: Boolean) {
+        onOwner {
+            if (trackingT9Symbols == enabled) return@onOwner
+            trackingT9Symbols = enabled
+            // Re-evaluate an existing composition on layout switches. Never republish commits.
+            val value = snapshot ?: return@onOwner
+            if (value.generation != inputSession || publicationState.isNewSession(value.generation)) return@onOwner
+            val batch = publicationState.updateT9SymbolMode(value.generation, t9SymbolMode(value))
+            if (batch.isNotEmpty()) events.offer(batch)
+        }
+    }
+
+    override suspend fun isCalculatorInput(): Boolean = onOwner {
+        val value = snapshot ?: return@onOwner false
+        if (!canReadT9Input(value)) return@onOwner false
+        // Wanxiang matches ^V.*$ on raw input; its displayed preedit may be reformatted.
+        Native.rawInput(value.generation, value.revision)?.text?.startsWith('V') == true
+    }
+
     override suspend fun isEmpty() = onOwner { snapshot?.preedit.isNullOrEmpty() }
     override suspend fun reset() { onOwner { act(0) } }
     override suspend fun moveCursor(position: Int) { onOwner { interactionTargets.moveCursor(position, inputSession, null) } }

@@ -5,6 +5,9 @@
 
 package org.fcitx.fcitx5.android.input
 
+import org.fcitx.fcitx5.android.input.config.ButtonsLayoutConfig
+import org.fcitx.fcitx5.android.input.config.ConfigProviders
+import org.fcitx.fcitx5.android.input.config.hasVoiceInputButton
 import org.fcitx.fcitx5.android.input.config.timeP4ConfigWork
 import org.fcitx.fcitx5.android.utils.P4ViewTiming
 
@@ -103,6 +106,7 @@ import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardSearchController
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardCategory
 import org.fcitx.fcitx5.android.input.cursor.CursorRange
+import org.fcitx.fcitx5.android.input.popup.ToolbarFolderPopup
 import org.fcitx.fcitx5.android.input.voice.js.JsAppDialog
 import org.fcitx.fcitx5.android.input.voice.js.JsAppInputConnection
 import org.fcitx.fcitx5.android.input.voice.js.JsTextProcessingController
@@ -110,6 +114,7 @@ import org.fcitx.fcitx5.android.input.cursor.CursorTracker
 import org.fcitx.fcitx5.android.input.keyboard.SpaceLongPressBehavior
 import org.fcitx.fcitx5.android.input.keyboard.StickyModifierController
 import org.fcitx.fcitx5.android.input.keyboard.TextKeyboard
+import org.fcitx.fcitx5.android.input.picker.SymbolCatalogs
 import org.fcitx.fcitx5.android.input.voice.VoiceInputProviderManager
 import org.fcitx.fcitx5.android.utils.InputMethodUtil
 import org.fcitx.fcitx5.android.utils.ClipboardSharedContent
@@ -124,6 +129,7 @@ import org.fcitx.fcitx5.android.utils.isTypeNull
 import org.fcitx.fcitx5.android.utils.monitorCursorAnchor
 import org.fcitx.fcitx5.android.utils.styledColorOrDefault
 import org.fcitx.fcitx5.android.utils.styledFloat
+import org.fcitx.fcitx5.android.utils.timberDebugEnabled
 import org.fcitx.fcitx5.android.utils.userManager
 import org.fcitx.fcitx5.android.utils.withBatchEdit
 import splitties.bitflags.hasFlag
@@ -634,7 +640,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun postFcitxKeyJob(block: suspend FcitxAPI.() -> Unit): Job = postFcitxKeyJob("key", block)
 
     /** Literal keys, clipboard text and final voice results share the admitted input FIFO. */
-    fun commitLiteralTextOrdered(text: String, cursor: Int = -1, onResult: ((Boolean) -> Unit)? = null): Job {
+    fun commitLiteralTextOrdered(
+        text: String, cursor: Int = -1, calculatorKey: Char? = null, onResult: ((Boolean) -> Unit)? = null
+    ): Job {
         val editor = editorSession.capture()
         val connection = currentInputConnection
         if (editor == null || connection == null) {
@@ -647,6 +655,12 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
                 editor.isCurrent() && currentInputConnection === connection && FcitxDaemon.canDeliverInputKey(ticket)
             }
             if (!current) return@postFcitxKeyJobWithTicket
+            // Decide after pending KP keys, before the literal path selects a candidate and resets Rime.
+            if (calculatorKey != null && isCalculatorInput()) {
+                sendKey(calculatorKey, KeyStates.Virtual.states)
+                accepted = true
+                return@postFcitxKeyJobWithTicket
+            }
             awaitTextProcessingEvents(this)
             val capturing = withContext(Dispatchers.Main.immediate) { textProcessing.isActive }
             if (capturing) confirmRimeForTextProcessing(this)
@@ -839,6 +853,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun postCandidateSelection(target: org.fcitx.fcitx5.android.core.CandidateSelectionTarget): Job =
         postCandidateSelection { selectCandidateIfCurrent(target.index, target.global, target.context) }
 
+    /** Page turns belong to the editor and key ticket captured before queueing them, like selections. */
+    fun postCandidatePaging(delta: Int): Job = postFcitxKeyJob("candidate-page") { offsetCandidatePage(delta) }
+
     /** A character pick belongs to the editor and key ticket captured before queueing it. */
     fun commitCandidateCharacter(character: String): Job {
         val token = editorSession.capture() ?: return Job().apply { complete() }
@@ -984,7 +1001,16 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             }
             events.collect { event ->
                 if (!FcitxDaemon.isCurrentInputSession(event.inputSession)) return@collect
-                androidx.tracing.trace("rime.direct.consume") { handleFcitxEvent(event) }
+                if (event is FcitxEvent.CandidateListEvent || event is FcitxEvent.PagedCandidateEvent ||
+                    event is FcitxEvent.StatusAreaEvent
+                ) {
+                    // The service has no branch for these: they are presentation events for the
+                    // candidate and status views. Diagnostics still record the delivery, but the
+                    // traced dispatch per keystroke is skipped.
+                    inputDeliveryDiagnostics.received(event)
+                } else {
+                    androidx.tracing.trace("rime.direct.consume") { handleFcitxEvent(event) }
+                }
                 if (event is FcitxEvent.InputBarrierEvent) textProcessingEvents.value = event.id
             }
         }
@@ -1006,6 +1032,9 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             androidx.core.content.ContextCompat.RECEIVER_EXPORTED
         )
         Logx.i(LogTag.Voice, "registered floating voice receiver actions=$voiceIntentFilter")
+        // The symbol panel reads and parses its catalog while building its view; warm the
+        // catalogs in the background so the first open is not a main-thread read.
+        lifecycleScope.launch(Dispatchers.IO) { SymbolCatalogs.warm() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             postFcitxJob {
                 SubtypeManager.syncWith(enabledIme())
@@ -1622,6 +1651,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onWindowHidden() {
+        toolbarFolderPopup.dismiss()
         textProcessing.detach()
         inputView?.clearTypingEffects()
         inputView?.onFloatingWindowHidden()
@@ -1773,8 +1803,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         // It must not leave a physical KeyEvent in the cache when the engine forwards it.
         if (!virtualMacroKey) cachedKeyEvents.put(timestamp, forwardedEvent)
         val sym = KeySym.fromKeyEvent(forwardedEvent)
-        Timber.v("forwardKeyEvent: keyCode=%d scanCode=%d action=%d unicodeChar=%d sym=%s",
-            forwardedEvent.keyCode, forwardedEvent.scanCode, forwardedEvent.action, forwardedEvent.unicodeChar, sym)
+        if (timberDebugEnabled) {
+            Timber.v("forwardKeyEvent: keyCode=%d scanCode=%d action=%d unicodeChar=%d sym=%s",
+                forwardedEvent.keyCode, forwardedEvent.scanCode, forwardedEvent.action, forwardedEvent.unicodeChar, sym)
+        }
         if (sym != null) {
             var states = if (preserveModifierState) {
                 keyStatesFromEventRaw(forwardedEvent)
@@ -2004,8 +2036,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
             KeyEvent.FLAG_FROM_SYSTEM, // flags: mark as coming from system hardware
             InputDevice.SOURCE_KEYBOARD // source: physical keyboard
         )
-        Timber.v("sendSimulatedKeyEvent: keyCode=%d scanCode=%d action=%d unicodeChar=%d",
-            keyCode, scanCode, action, event.unicodeChar)
+        if (timberDebugEnabled) {
+            Timber.v("sendSimulatedKeyEvent: keyCode=%d scanCode=%d action=%d unicodeChar=%d",
+                keyCode, scanCode, action, event.unicodeChar)
+        }
         forwardKeyEvent(event, preserveModifierState = true, virtualMacroKey = virtualMacroKey)
         if (fromMacro) {
             inputView?.clearKawaiiBarFocusAfterMacro()
@@ -2211,6 +2245,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     fun stopClipboardSearch() { ClipboardSearchController.stop() }
 
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+        toolbarFolderPopup.dismiss()
         textProcessing.detach()
         inputView?.onEditorInputSessionStarting()
         inputView?.clearTypingEffects()
@@ -2311,11 +2346,13 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     private fun ensurePreferredVoiceInputProviderAvailable() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !userManager.isUserUnlocked) return
         val keyboardPrefs = AppPrefs.getInstance().keyboard
-        val voiceInputReachable =
-            keyboardPrefs.showVoiceInputButton.getValue() ||
-                keyboardPrefs.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInput ||
-                keyboardPrefs.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInputHold
-        if (!voiceInputReachable) return
+        val spaceUsesVoice = keyboardPrefs.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInput ||
+            keyboardPrefs.spaceKeyLongPressBehavior.getValue() == SpaceLongPressBehavior.VoiceInputHold
+        if (!spaceUsesVoice) {
+            val buttonsConfig = ConfigProviders.readButtonsLayoutConfig<ButtonsLayoutConfig>()?.value
+                ?: ButtonsLayoutConfig.default()
+            if (!buttonsConfig.hasVoiceInputButton()) return
+        }
         val preferredVoiceInput = keyboardPrefs.preferredVoiceInput.getValue()
         VoiceInputProviderManager.ensureProviderAvailable(this, preferredVoiceInput)
     }
@@ -2331,7 +2368,11 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         if (jsAppInputConnection != null) return
         // onUpdateSelection can left behind when user types quickly enough, eg. long press backspace
         cursorUpdateIndex += 1
-        Timber.d("onUpdateSelection: old=[$oldSelStart,$oldSelEnd] new=[$newSelStart,$newSelEnd] cand=[$candidatesStart,$candidatesEnd]")
+        // This callback fires for every composing/commit/selection update; build the message
+        // only when debug logging is on.
+        if (timberDebugEnabled) {
+            Timber.d("onUpdateSelection: old=[$oldSelStart,$oldSelEnd] new=[$newSelStart,$newSelEnd] cand=[$candidatesStart,$candidatesEnd]")
+        }
         handleCursorUpdate(
             newSelStart,
             newSelEnd,
@@ -2637,7 +2678,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        toolbarFolderPopup.dismiss()
         textProcessing.detach()
+        // A gesture may still be initializing its App before a window is attached.
+        jsAppDismiss?.invoke()
         inputView?.clearTypingEffects()
         statisticsStore?.endSession()
         Timber.d("onFinishInputView: finishingInput=$finishingInput")
@@ -2665,6 +2709,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onFinishInput() {
+        toolbarFolderPopup.dismiss()
         inputView?.clearTypingEffects()
         jsAppDismiss?.invoke()
         editorSession.end()
@@ -2700,6 +2745,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     }
 
     override fun onDestroy() {
+        toolbarFolderPopup.dismiss()
         FcitxDaemon.setKeyboardWindowVisible(false)
         jsAppDismiss?.invoke()
         editorSession.end()
@@ -2751,6 +2797,8 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
         }
     }
 
+    internal val toolbarFolderPopup = ToolbarFolderPopup(this)
+    internal val isPasswordEditor get() = capabilityFlags.has(CapabilityFlag.Password)
     private var showingDialog: Dialog? = null
 
     // Selection menus keep the editor's window focus. Deliver keys through the
@@ -2758,6 +2806,10 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
     // predictive-Back devices InputMethodService's own compatibility callback
     // converts the gesture to these same onKeyDown/onKeyUp calls.
     private fun dispatchDialogKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && toolbarFolderPopup.isShowing) {
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) toolbarFolderPopup.dismiss()
+            return true
+        }
         val dialog = showingDialog?.takeIf { it.isShowing } ?: return false
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             // A non-focusable Dialog does not consume Back DOWN itself. Returning

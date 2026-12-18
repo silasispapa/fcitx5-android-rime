@@ -6,7 +6,12 @@ package org.fcitx.fcitx5.android.input.config
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.fcitx.fcitx5.android.input.keyboard.MacroStep
+import org.fcitx.fcitx5.android.utils.FileUtil
+import java.io.File
 
 /**
  * Represents a configurable button on Kawaii Bar or Status Area.
@@ -68,8 +73,35 @@ data class ConfigurableButton(
      * When non-null and non-empty, executes these steps instead of looking up [ButtonAction.fromId].
      */
     @SerialName("macroSteps")
-    val macroSteps: List<MacroStep>? = null
-)
+    val macroSteps: List<MacroStep>? = null,
+
+    /** A folder has one level of ordered actions. Its first action supplies the cover. */
+    val members: List<ConfigurableButton> = emptyList(),
+    val tapFirst: Boolean = false
+) {
+    val cover: ConfigurableButton get() = members.firstOrNull() ?: this
+    val isFolder: Boolean get() = members.isNotEmpty()
+}
+
+internal fun List<ConfigurableButton>.includingMembers() = flatMap { listOf(it) + it.members }
+
+private val fixedButtonIds = setOf("toolbar_toggle", "hide_keyboard", "more", "input_method_options")
+
+/** Keep old flat layouts intact. Never expose a nested folder or a fixed control as an action. */
+internal fun List<ConfigurableButton>.visibleButtons(password: Boolean = false): List<ConfigurableButton> {
+    val seen = mutableSetOf<String>()
+    fun allowed(id: String) = id !in fixedButtonIds && !(password && id == "voice_input")
+    return mapNotNull { button ->
+        if (!allowed(button.id) || !seen.add(button.id)) return@mapNotNull null
+        if (!button.isFolder) return@mapNotNull button
+        val members = button.members.filter { !it.isFolder && it.id != button.id && allowed(it.id) }
+            .distinctBy { it.id }
+            .filter { seen.add(it.id) }
+        if (members.isEmpty()) return@mapNotNull null
+        // Hiding the first action must never silently redirect a tap to another action.
+        button.copy(members = members, tapFirst = button.tapFirst && members.first() == button.cover)
+    }
+}
 
 /**
  * Unified configuration for both Kawaii Bar and Status Area buttons layout.
@@ -107,7 +139,10 @@ data class ButtonsLayoutConfig(
      * Supports custom icon, text, and label.
      */
     @SerialName("hideKeyboardButton")
-    val hideKeyboardButton: ConfigurableButton = ConfigurableButton("hide_keyboard")
+    val hideKeyboardButton: ConfigurableButton = ConfigurableButton("hide_keyboard"),
+
+    /** Null distributes buttons evenly. Otherwise 0..100 positions the compact row in free space. */
+    val kawaiiBarPosition: Int? = null
 ) {
     companion object {
         /**
@@ -138,8 +173,39 @@ data class ButtonsLayoutConfig(
  * The status area has a fixed opener, so obsolete "more" buttons are not displayed.
  * Respect the saved list: removing a default button must not add it back on the next load.
  */
-fun ButtonsLayoutConfig.displayedKawaiiBarButtons(): List<ConfigurableButton> =
-    kawaiiBarButtons.filter { it.id != "more" }
+fun ButtonsLayoutConfig.displayedKawaiiBarButtons(
+    password: Boolean = false
+): List<ConfigurableButton> = kawaiiBarButtons.visibleButtons(password)
+
+/** Whether either the toolbar or status area already exposes the voice input action. */
+fun ButtonsLayoutConfig.hasVoiceInputButton(): Boolean =
+    (kawaiiBarButtons + statusAreaButtons).includingMembers().any { it.id == "voice_input" }
+
+private val migrationJson = Json { prettyPrint = true }
+
+/**
+ * One-time migration for the retired `show_voice_input_button` preference.
+ *
+ * The old switch appended a voice button to the toolbar at runtime. Now that the toolbar is
+ * fully configurable, persist that button once so existing users keep seeing it in the same
+ * position and can edit or remove it in the button customizer.
+ */
+internal fun migrateLegacyVoiceInputButton(file: File): Boolean {
+    val config = if (file.exists()) {
+        runCatching { UserJsonConfigStore.parser.decodeFromString<ButtonsLayoutConfig>(file.readText()) }
+            .getOrNull() ?: return false
+    } else {
+        ButtonsLayoutConfig.default()
+    }
+    if (config.hasVoiceInputButton()) return true
+    val migrated = config.copy(
+        kawaiiBarButtons = config.kawaiiBarButtons + ConfigurableButton("voice_input")
+    )
+    return runCatching {
+        FileUtil.writeAtomically(file, migrationJson.encodeToString(migrated) + "\n")
+        true
+    }.getOrDefault(false)
+}
 
 /**
  * Configuration for Kawaii Bar buttons layout.

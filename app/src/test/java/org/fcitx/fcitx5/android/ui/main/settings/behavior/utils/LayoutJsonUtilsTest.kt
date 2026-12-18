@@ -77,12 +77,11 @@ class LayoutJsonUtilsTest {
         assertTrue(parsed.isEmpty())
     }
 
-    /** LanguageKey filtering must still work while skipping malformed entries. */
+    /** LanguageKey is an ordinary layout key now that the global hide switch is retired. */
     @Test
-    fun languageKeyIsFilteredWhenDisabled() {
+    fun languageKeyIsParsedLikeAnyOtherKey() {
         val json = """[{"type": "LanguageKey"}, {"type": "AlphabetKey", "main": "q", "alt": "1"}]"""
-        assertEquals(2, LayoutJsonUtils.parseKeyJsonArray(row(json), showLangSwitch = true).size)
-        assertEquals(1, LayoutJsonUtils.parseKeyJsonArray(row(json), showLangSwitch = false).size)
+        assertEquals(2, LayoutJsonUtils.parseKeyJsonArray(row(json)).size)
     }
 
     /** A2: a MacroKey without a tap action is skipped instead of throwing. */
@@ -561,11 +560,9 @@ class LayoutJsonUtilsTest {
     }
 
     @Test
-    fun hiddenLanguageKeyDoesNotLoseTheSplitRowSetting() {
+    fun skippedFirstKeyDoesNotLoseTheSplitRowSetting() {
         val parsed = LayoutJsonUtils.parseKeyJsonArray(
-            row(
-                """[{"type":"LanguageKey","splitRowDisabled":true},{"type":"AlphabetKey","main":"a","alt":"1"}]"""),
-            showLangSwitch = false
+            row("""[{"splitRowDisabled":true},{"type":"AlphabetKey","main":"a","alt":"1"}]""")
         )
         assertEquals(1, parsed.size)
         assertTrue(parsed.single().splitRowDisabled == true)
@@ -1179,5 +1176,34 @@ class LayoutJsonUtilsTest {
         ).single()
         assertEquals(0xFF5C6B89.toInt(), parsed.backgroundColor)
         assertEquals(0xFFAABBCC.toInt(), parsed.textColor)
+    }
+
+    @Test fun invalidNativeAppTargetsDiscardTheSelectionInTheKeyboardAndEditor() {
+        for (target in listOf("", ""","id":null""", ""","id":" """", ""","id":42""")) {
+            val keys = row("""[{"type":"ReturnKey","swipeUp":{"macro":[
+                {"type":"edit","action":"selectAll"},{"type":"app"$target}
+            ]}}]""")
+            assertTrue(LayoutJsonUtils.parseKeyJsonArray(keys).single().swipeUp!!.steps.isEmpty())
+            val editor = LayoutJsonUtils.parseLayoutRows(JsonArray(listOf(keys))).single().single()
+            val macro = (editor["swipeUp"] as Map<*, *>)["macro"] as List<*>
+            assertTrue(macro.isEmpty())
+        }
+    }
+
+    @Test fun foxySwipeCommandsRoundTripThroughEditorAndInvalidChainsDropTogether() {
+        val keys = row("""[{"ref":"rime.KP_Enter","override":{"swipe":{
+            "up":{"label":"计算","actions":[{"type":"app","command":"select_all"},
+                {"type":"app","command":"js.xingzhi_calculator","popup":false}]},
+            "down":{"actions":[{"type":"app","command":"select_all"},{"type":"app","command":"unknown"}]}
+        }}}]""")
+        val key = LayoutJsonUtils.parseKeyJsonArray(keys).single()
+        assertEquals("ReturnKey", key.type)
+        assertEquals("计算", key.swipeUpLabel)
+        assertEquals(listOf(MacroStep.Edit("selectAll"), MacroStep.AppAction("js.xingzhi_calculator")), key.swipeUp!!.steps)
+        assertTrue(key.swipeDown!!.steps.isEmpty())
+        val editor = LayoutJsonUtils.parseLayoutRows(JsonArray(listOf(keys))).single().single()
+        val macro = (editor["swipeUp"] as Map<*, *>)["macro"] as List<*>
+        assertEquals("js.xingzhi_calculator", (macro.last() as Map<*, *>)["id"])
+        assertEquals("计算", editor["swipeUpLabel"])
     }
 }

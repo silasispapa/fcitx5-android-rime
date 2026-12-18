@@ -12,7 +12,7 @@
 | CapsKey | 可选物理双向滑动宏和标签 | 0.15 | 点击切临时大写，长按/双击锁定；不是任意 tap 容器 |
 | LayoutSwitchKey | label 非空；subLabel 是目标字符串 | 0.15 | 内置切层/窗口，长按有符号/数字菜单；空 subLabel 有内置默认行为 |
 | CommaKey | 无专属必填字段 | 0.1 | 固定逗号，带表情入口 |
-| LanguageKey | 无专属必填字段 | 0.1 | 切 Rime 中英/ASCII，长按方案菜单；受显示语言键设置过滤 |
+| LanguageKey | 无专属必填字段 | 0.1 | 切 Rime 中英/ASCII，长按方案菜单 |
 | SpaceKey | 可选 label、旧 swipe/swipeLabel | 0（弹性） | 空格、专用长按/滑动路径；label 非空白才覆盖显示 |
 | SymbolKey | label 非空；可选物理双向滑动宏和标签 | 0.1 | **点击发标准句点**；label 仅键面，不是提交任意符号的方法 |
 | ReturnKey | 可选物理双向滑动宏和标签 | 0.15 | 回车或编辑器动作 |
@@ -41,6 +41,7 @@
 | swipeUpLabel / swipeDownLabel | 物理上下方向标签，不自动创建动作 |
 | longPressLabel | MacroKey 的长按宏候选/预览文字 |
 | tap / swipeUp / swipeDown / swipe / longPress | 动作对象；按[支持矩阵](<actions.md#slots>)使用 |
+| ref / override | 手机兼容导入时，仅省略 `type` 且 `ref` 为 `rime.KP_Enter` 才转换为 `ReturnKey` 并合并 `override`。详见 [JS 手势](<actions.md#js-gestures>) |
 | weight | 数字 0..1；省略/null 使用键型默认，0 为弹性，不是“隐藏” |
 | rowHeightPercent | 数字 1..100，可小数；同一行取最大有效值 |
 | splitAfter | 布尔；分体在该键之后断开，同一行最后有效标记胜出 |
@@ -62,6 +63,8 @@
 
 静态颜色接受加引号的 `#RGB`、`#ARGB`、`#RRGGBB`、`#AARRGGBB`、`0xAARRGGBB` 或十进制整数/字符串；六位补不透明 alpha，不接受任意 CSS 颜色名。建议使用 `"#FF336699"`。([P5](<sources.md#p5>))
 
+这套 camelCase 颜色字段用于按键，包括 `aux_bar.keys` 和 `aux_bar.t9.keys`。T9 符号/音节列表另用 snake_case 的三种颜色及 `_ref` 字段，静态色只读取 JSON 32 位整数；写法见[辅助栏](<format.md#aux-bar>)。([P13](<sources.md#p13>))
+
 Monet 后缀字段同时容纳两种引用：`theme:字段名` 读取当前主题；其他非空字符串按 Android 系统颜色资源名解析，如 `system_accent1_500`。引用解析失败回该角色静态色，再按外观默认主题处理。theme 引用不限于 Android 12；系统资源是否存在由设备决定。([P5](<sources.md#p5>))
 
 可用 theme 字段名：backgroundColor、barColor、keyboardColor、keyBackgroundColor、keyTextColor、candidateTextColor、candidateLabelColor、candidateCommentColor、altKeyBackgroundColor、altKeyTextColor、accentKeyBackgroundColor、accentKeyTextColor、keyPressHighlightColor、keyShadowColor、popupBackgroundColor、popupTextColor、spaceBarColor、dividerColor、clipboardEntryColor、genericActiveBackgroundColor、genericActiveForegroundColor。前缀和大小写必须准确；不支持 CSS var()/算式。
@@ -72,7 +75,9 @@ Monet 后缀字段同时容纳两种引用：`theme:字段名` 读取当前主�
 
 行高：同行取最大有效 rowHeightPercent；未声明的行分享剩余，若无剩余使用默认份额，然后统一归一化为 100%。总和不是 100 时不会简单裁切。推荐整行使用一致值，避免增删键改变最大值。键盘总高度则是[元数据](<format.md#selection>)；两种百分比不可互换。
 
-分体：splitAfter 放在非末尾键；多标记以最后一个为准，末键标记不能形成有效断点时回自动。splitRowDisabled 放在行首；其优先让该行不拆分并禁用中键复制。LanguageKey 被隐藏时，解析器仍把原行首标记传给首个可见键。移动/复制行首键要保留行语义；普通单键复制不应意外带走行设置。([P1](<sources.md#p1>)、[P6](<sources.md#p6>))
+相对行高示例：原有四行等高，新增数字行，要求高度为字母行的 72.5%。五行分别用 `72.5, 100, 100, 100, 100`，实际归一化后约占 `15.34%, 21.16%, 21.16%, 21.16%, 21.16%`。只写数字行 `72.5` 而其余行缺省时，数字行会占整盘的 72.5%。若原底栏较矮，先算出原各行实际比例，按目标字母行乘 0.725 推出新行，统一按最高行缩放到 100，保留原比例。再次编辑前先检查数字行是否存在，避免重复插入。
+
+分体：splitAfter 放在非末尾键；多标记以最后一个为准，末键标记不能形成有效断点时回自动。splitRowDisabled 放在行首；其优先让该行不拆分并禁用中键复制。若行首键畸形被跳过，解析器仍把原行首标记传给首个成功解析的键。移动/复制行首键要保留行语义；普通单键复制不应意外带走行设置。([P1](<sources.md#p1>)、[P6](<sources.md#p6>))
 
 <a id="compose"></a>
 ## 合成态覆盖

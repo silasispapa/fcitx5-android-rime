@@ -172,8 +172,8 @@ object SettingsSearchIndex {
         R.string.space_key_label_mode to "space_key_label_mode",
         R.string.space_swipe_move_cursor to "space_swipe_move_cursor",
         R.string.space_swipe_vertical_cursor to "space_swipe_vertical_cursor",
-        R.string.show_lang_switch_key to "show_lang_switch_key",
         R.string.use_single_rime_session to "use_single_rime_session",
+        R.string.start_in_chinese_mode to "start_in_chinese_mode",
         R.string.allow_ime_in_password_fields to "allow_ime_in_password_fields",
 
         /* 键盘 · 按键反馈 */
@@ -203,7 +203,6 @@ object SettingsSearchIndex {
         R.string.expanded_candidate_style to "expanded_candidate_style",
 
         /* 键盘 · 语音 */
-        R.string.show_voice_input_button to "show_voice_input_button",
         R.string.preferred_voice_input to "preferred_voice_input",
 
         /* 键盘形态（原先无入口的两个功能） */
@@ -320,6 +319,14 @@ object SettingsSearchIndex {
             listOf(
                 "single session", "session", "会话", "单一会话", "跨应用", "复用", "上下文",
                 "方案", "开关", "schema", "rime", "中州韵"
+            ),
+            route = rimeRoute(context)
+        ),
+        SettingsSearchEntry(
+            R.string.start_in_chinese_mode, P_ENGINE,
+            listOf(
+                "start in chinese", "default chinese", "chinese mode", "默认中文", "启动中文",
+                "每次", "英文模式", "ASCII", "ascii_mode", "中英文", "rime", "中州韵"
             ),
             route = rimeRoute(context)
         ),
@@ -479,13 +486,13 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             R.string.settings_ui_motion_enter,
             P_APPEARANCE + listOf(R.string.settings_ui_appearance, R.string.settings_ui_motion_title),
-            listOf("enter animation", "页面切换", "滑入"),
+            listOf("enter animation", "页面切换", "滑入", "MD3", "共享轴", "视差", "推拉"),
             route = SettingsRoute.SettingsUiMotion
         ),
         SettingsSearchEntry(
             R.string.settings_ui_motion_return,
             P_APPEARANCE + listOf(R.string.settings_ui_appearance, R.string.settings_ui_motion_title),
-            listOf("return animation", "back animation", "滑出"),
+            listOf("return animation", "back animation", "滑出", "共享轴", "视差", "推拉"),
             route = SettingsRoute.SettingsUiMotion
         ),
         SettingsSearchEntry(
@@ -508,6 +515,16 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             R.string.key_radius, P_THEME,
             listOf("radius", "圆角", "yuanjiao", "corner"),
+            route = SettingsRoute.Theme
+        ),
+        SettingsSearchEntry(
+            R.string.key_horizontal_margin, P_THEME,
+            listOf("horizontal margin", "按键横向边距", "键间距", "左右间距"),
+            route = SettingsRoute.Theme
+        ),
+        SettingsSearchEntry(
+            R.string.key_vertical_margin, P_THEME,
+            listOf("vertical margin", "按键纵向边距", "上下间距", "行距"),
             route = SettingsRoute.Theme
         ),
         SettingsSearchEntry(
@@ -819,11 +836,6 @@ object SettingsSearchIndex {
             listOf("vertical cursor", "上下", "纵向", "上下移动光标", "shangxia"),
             route = keyboard(BEHAVIOR)
         ),
-        SettingsSearchEntry(
-            R.string.show_lang_switch_key, P_KEYBOARD,
-            listOf("language", "语言", "yuyan", "中英", "切换键"),
-            route = keyboard(BEHAVIOR)
-        ),
 
         SettingsSearchEntry(
             R.string.keyboard_category_feedback, P_KEYBOARD,
@@ -941,6 +953,11 @@ object SettingsSearchIndex {
             route = keyboard(CANDIDATE)
         ),
         SettingsSearchEntry(
+            R.string.expanded_candidate_grid_span_count, P_INPUT,
+            listOf("grid span", "展开候选列数", "格子列数", "列数", "宫格"),
+            route = keyboard(CANDIDATE)
+        ),
+        SettingsSearchEntry(
             R.string.horizontal_candidate_overflow_scroll, P_INPUT,
             listOf("candidate scroll", "候选滚动", "长候选", "候选词过长", "横向滚动"),
             route = keyboard(CANDIDATE)
@@ -949,11 +966,6 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             R.string.keyboard_category_voice, P_KEYBOARD,
             listOf("voice", "语音", "yuyin", "话筒"),
-            route = keyboard(VOICE)
-        ),
-        SettingsSearchEntry(
-            R.string.show_voice_input_button, P_KEYBOARD,
-            listOf("voice button", "显示语音按钮", "话筒"),
             route = keyboard(VOICE)
         ),
         SettingsSearchEntry(
@@ -1059,6 +1071,12 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             R.string.candidates_window_padding, P_ANDROID,
             listOf("padding", "候选边距", "内边距"),
+            route = SettingsRoute.CandidatesWindow
+        ),
+        // 候选项内边距属于 AppPrefs.Candidates，由候选窗口页渲染，不在「键盘 · 候选栏样式」里。
+        SettingsSearchEntry(
+            R.string.candidates_padding, P_CANDIDATES,
+            listOf("candidate padding", "候选项内边距", "候选间距"),
             route = SettingsRoute.CandidatesWindow
         ),
         SettingsSearchEntry(
@@ -1271,7 +1289,7 @@ object SettingsSearchIndex {
         ),
         SettingsSearchEntry(
             R.string.vivo_keypress_workaround, P_ADVANCED,
-            listOf("vivo", "origin", "按键检测", "兼容"),
+            listOf("vivo", "origin", "xiaomi", "miui", "小米", "按键检测", "重复触发", "兼容"),
             route = SettingsRoute.Advanced
         ),
         SettingsSearchEntry(

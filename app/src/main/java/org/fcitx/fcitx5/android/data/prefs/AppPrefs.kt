@@ -105,7 +105,8 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             R.string.vivo_keypress_workaround,
             "vivo_keypress_workaround",
             // Some vivo and Xiaomi input windows can dispatch a key gesture more than once.
-            DeviceUtil.isVivoOriginOS || DeviceUtil.isMIUI
+            DeviceUtil.isVivoOriginOS || DeviceUtil.isMIUI,
+            R.string.vivo_keypress_workaround_summary
         )
         val ignoreSystemWindowInsets = switch(
             R.string.ignore_system_window_insets, "ignore_system_window_insets", false
@@ -214,6 +215,14 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             true,
             R.string.use_single_rime_session_summary
         )
+        // 默认关闭以保留 Rime 的中英文恢复结果；开启后每次开始输入都切回中文，
+        // 包括跨应用复用会话以及 Rime 从 user.yaml 恢复的 ascii_mode。
+        val startInChineseMode = switch(
+            R.string.start_in_chinese_mode,
+            "start_in_chinese_mode",
+            false,
+            R.string.start_in_chinese_mode_summary
+        )
         // 默认关闭：密码框只把按键直录给编辑器，不进 Rime，因而无法切到中文等方案。
         // 开启后密码框的按键交给 Rime，但该输入框仍然不学习、不计统计、不开放语音输入。
         val allowImeInPasswordFields = switch(
@@ -229,9 +238,7 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             false
         )
 
-        val showVoiceInputButton =
-            switch(R.string.show_voice_input_button, "show_voice_input_button", false)
-        // 长按空格也会使用首选语音输入，不依赖工具栏按钮是否显示。
+        // 长按空格也会使用首选语音输入，不依赖工具栏是否配置语音按钮。
         val preferredVoiceInput = voiceInputPreference(
             R.string.preferred_voice_input, "preferred_voice_input", ""
         )
@@ -286,8 +293,6 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
             "space_swipe_vertical_cursor",
             true
         ) { spaceSwipeMoveCursor.getValue() }
-        val showLangSwitchKey =
-            switch(R.string.show_lang_switch_key, "show_lang_switch_key", true)
         val textKeyboardLayoutProfile = ManagedPreference.PString(
             sharedPreferences,
             "text_keyboard_layout_profile",

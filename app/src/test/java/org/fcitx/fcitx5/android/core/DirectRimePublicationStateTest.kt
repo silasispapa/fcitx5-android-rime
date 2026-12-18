@@ -12,6 +12,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DirectRimePublicationStateTest {
+
+    @Test fun deduplicatedCandidatesKeepTheirSessionAndSelectionContext() {
+        val state = state()
+        val first = snapshot(generation = 7, handled = true)
+        build(state, first)
+        val firstPage = requireNotNull(state.lastCandidateEvent)
+        assertEquals(7L, firstPage.inputSession)
+        val next = Snapshot.reusePresentation(first, 2)
+        assertTrue(build(state, next, first).isEmpty())
+        val cached = state.lastCandidateEvent as FcitxEvent.PagedCandidateEvent
+        assertEquals("你", cached.data.candidates.single().text)
+        assertEquals(7L, cached.inputSession)
+        assertSame(cached, state.publicationFrame().candidateEvent)
+        assertEquals(firstPage.candidateActionContext, cached.candidateActionContext)
+        assertEquals(cached.candidateActionContext, cached.data.candidates.single().selectionTarget?.context)
+    }
+
     private val initialEntry = InputMethodEntry("Before binding")
     private val entry = InputMethodEntry("Rime")
     private val menuInputs = mutableListOf<Snapshot>()
@@ -37,6 +54,22 @@ class DirectRimePublicationStateTest {
         0, true, 2, arrayOf("你"), arrayOf("注"), arrayOf("同标签"),
         schemaName, 0, "你", arrayOf("1"), tabsRevision = 8,
     )
+
+    @Test fun togglingT9OnlyUpdatesTheCurrentPanelWithoutReplayingCommit() {
+        val state = state()
+        build(state, snapshot(commit = "你"))
+        val original = state.inputPanelCached
+        val version = state.candidateVersion
+        assertTrue(state.updateT9SymbolMode(6, true).isEmpty())
+        val event = state.updateT9SymbolMode(7, true).single()
+        assertTrue(event is FcitxEvent.InputPanelEvent)
+        assertEquals(7L, event.inputSession)
+        assertEquals(original.copy(wanxiangSymbolMode = true), state.inputPanelCached)
+        assertTrue(state.updateT9SymbolMode(7, true).isEmpty())
+        assertTrue(state.updateT9SymbolMode(7, false).single() is FcitxEvent.InputPanelEvent)
+        assertEquals(original, state.inputPanelCached)
+        assertEquals(version, state.candidateVersion)
+    }
 
     private fun panel(value: Snapshot, hint: String = "", hintId: Long = 0) =
         DirectRimePresentation.inputPanel(value, "ComposingText", false, true, hint, "", hintId)
@@ -194,6 +227,7 @@ class DirectRimePublicationStateTest {
         val ime = state.inputMethodEntryCached
 
         val cleared = state.clearBinding(8)
+        assertNull(state.publicationFrame().candidateEvent)
 
         assertEquals(listOf(FcitxEvent.EventType.ClientPreedit, FcitxEvent.EventType.InputPanel,
             FcitxEvent.EventType.PagedCandidate), cleared.map { it.eventType })
@@ -270,7 +304,7 @@ class DirectRimePublicationStateTest {
         val actions = state.statusAreaActionsCached
         val version = state.candidateVersion
 
-        val unavailable = state.showUnavailable("准备失败")
+        val unavailable = state.showUnavailable("准备失败", 7)
 
         assertEquals(listOf(FcitxEvent.EventType.InputPanel), unavailable.map { it.eventType })
         assertEquals(0L, unavailable.single().inputSession)
@@ -417,9 +451,12 @@ class DirectRimePublicationStateTest {
         assertSame(ime, frame.inputMethodEntry)
         assertSame(actions, frame.statusAreaActions)
 
-        state.showUnavailable("准备失败")
+        state.showUnavailable("准备失败", 8)
 
         assertEquals("准备失败", state.inputPanelCached.auxUp.toString())
+        assertSame(FormattedText.Empty, state.clientPreeditCached)
+        assertNull(state.lastCandidateEvent)
+        assertEquals(7L, frame.candidateEvent?.inputSession)
         assertSame(client, frame.clientPreedit)
         assertSame(panel, frame.inputPanel)
         assertSame(ime, frame.inputMethodEntry)

@@ -199,7 +199,7 @@ class TextKeyboard private constructor(
         /**
          * Maximum number of parsed layouts kept in [cachedKeyDefLayouts].
          *
-         * Cache keys combine input method, sub mode, showLangSwitch and display-text context,
+         * Cache keys combine input method, sub mode and display-text context,
          * so the set of distinct keys grows with usage; the map is only cleared wholesale when
          * the layout file changes. A bound keeps it proportional to what the user actually
          * switches between, while still covering a normal rotation of layouts.
@@ -794,7 +794,7 @@ class TextKeyboard private constructor(
             val objectElement = layoutElement as? JsonObject ?: return null
             val meta = objectElement[LAYOUT_META_KEY] as? JsonObject ?: return null
             val auxBarConfig = meta[LAYOUT_META_AUX_BAR_KEY] as? JsonObject ?: return null
-            val position = when (auxBarConfig["position"]?.jsonPrimitive?.content) {
+            val position = when ((auxBarConfig["position"] as? JsonPrimitive)?.content) {
                 "top" -> AuxBarPosition.Top
                 "bottom" -> AuxBarPosition.Bottom
                 "left" -> AuxBarPosition.Left
@@ -805,7 +805,7 @@ class TextKeyboard private constructor(
             val sizePercent = if (position == AuxBarPosition.AbovePreedit) {
                 0f
             } else {
-                auxBarConfig["size_percent"]?.jsonPrimitive?.floatOrNull
+                (auxBarConfig["size_percent"] as? JsonPrimitive)?.floatOrNull
                     ?.takeIf { it.isFinite() }
                     ?.coerceIn(5f, 95f)
                     ?: return null
@@ -814,9 +814,10 @@ class TextKeyboard private constructor(
                 position,
                 sizePercent,
                 AuxBarConfig.normalizeTabVisibleCount(
-                    auxBarConfig["tab_visible_count"]?.jsonPrimitive?.floatOrNull
+                    (auxBarConfig["tab_visible_count"] as? JsonPrimitive)?.floatOrNull
                 ),
-                auxBarConfig["pin_last_key"]?.jsonPrimitive?.booleanOrNull ?: false
+                (auxBarConfig["pin_last_key"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                t9 = LayoutJsonUtils.readAuxBarT9Config(auxBarConfig)
             )
         }
 
@@ -842,7 +843,7 @@ class TextKeyboard private constructor(
                 subModeLabel, schemaId, subModeName, legacyTargetIsUp
             )
             return state.resolveAuxBarKeyDefs(keyContext) {
-                state.auxBarKeys.mapNotNull { keyMap ->
+                state.effectiveAuxBarKeys.mapNotNull { keyMap ->
                     runCatching {
                         val jsonObject = JsonObject(
                             keyMap.mapValues { (_, v) -> LayoutJsonUtils.convertToJsonProperty(v) }
@@ -1025,7 +1026,6 @@ class TextKeyboard private constructor(
                 .distinct()
                 .joinToString(separator = "|")
                 .ifEmpty { "none" }
-            val showLangSwitch = AppPrefs.getInstance().keyboard.showLangSwitchKey.getValue()
             val legacyTargetIsUp = legacySwipeTargetIsUp()
             val variant = state.variant
             val json = textLayoutJson
@@ -1074,7 +1074,7 @@ class TextKeyboard private constructor(
                 if (json != null) {
                     val forcedLayout = findLayoutElementByKey(json, forced)
                     if (forcedLayout != null) {
-                        val cacheKey = "${cacheKeyPrefix()}forced:$forced:${state.variant.name}:$showLangSwitch:$displayTextContextCacheKey:legacyUp=$legacyTargetIsUp"
+                        val cacheKey = "${cacheKeyPrefix()}forced:$forced:${state.variant.name}:$displayTextContextCacheKey:legacyUp=$legacyTargetIsUp"
                         val baseName = forced.substringBefore(':')
                         val forcedSub = forced.substringAfter(':', "")
                         val forcedElement: JsonElement = if (forcedSub.isNotEmpty()) {
@@ -1106,7 +1106,7 @@ class TextKeyboard private constructor(
                         return cachedKeyDefLayout(cacheKey, "forced") {
                             forcedRows.map { rowElement ->
                                 timeP4ConfigWork("layout.key_json.row", "forced") {
-                                    LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray, showLangSwitch)
+                                    LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray)
                                 }
                                     .mapNotNull {
                                         timeP4ConfigWork("layout.keydef.create", "forced") {
@@ -1149,11 +1149,11 @@ class TextKeyboard private constructor(
                             resolvedLayoutHeightPercentOverride =
                                 parseLayoutHeightPercentOverride(element)
                             setAuxSource("password:$key", element, element, useSubModes = false)
-                            val cacheKey = "${cacheKeyPrefix()}pwd:$key:${variant.name}:$showLangSwitch:$lastRawModified:legacyUp=$legacyTargetIsUp"
+                            val cacheKey = "${cacheKeyPrefix()}pwd:$key:${variant.name}:$lastRawModified:legacyUp=$legacyTargetIsUp"
                             val keys = cachedKeyDefLayout(cacheKey, "password") {
                                 rows.map { rowElement ->
                                     timeP4ConfigWork("layout.key_json.row", "password") {
-                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray, showLangSwitch)
+                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray)
                                     }
                                         .mapNotNull {
                                             timeP4ConfigWork("layout.keydef.create", "password") {
@@ -1179,7 +1179,7 @@ class TextKeyboard private constructor(
                 state.auxBarConfig = null
                 state.auxBarKeys = emptyList()
                 state.candidateFilterSource = CandidateFilterSource()
-                return getDefaultLayout(showLangSwitch)
+                return getDefaultLayout()
             }
 
             // Only an explicit IME/sub-layout field survives a row fallback. Missing fields
@@ -1219,14 +1219,13 @@ class TextKeyboard private constructor(
                                 if (json[layoutKey] === imeLayoutElement) layoutKey else ime.displayName,
                                 imeLayoutElement, auxElement, rowsElement
                             )
-                            // Use a cache key that includes submode and showLangSwitch for proper caching
-                            // Include showLangSwitch in cache key so layout is re-created when setting changes
+                            // Use a cache key that includes submode for proper caching
                             val cacheSubMode = matchedSubModeKey ?: "default"
-                            val cacheKey = "${cacheKeyPrefix()}$layoutKey:$cacheSubMode:${variant.name}:$showLangSwitch:$displayTextContextCacheKey:legacyUp=$legacyTargetIsUp"
+                            val cacheKey = "${cacheKeyPrefix()}$layoutKey:$cacheSubMode:${variant.name}:$displayTextContextCacheKey:legacyUp=$legacyTargetIsUp"
                             return cachedKeyDefLayout(cacheKey, "ime") {
                                 layoutArray.map { rowElement ->
                                     timeP4ConfigWork("layout.key_json.row", "ime") {
-                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray, showLangSwitch)
+                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray)
                                     }
                                         .mapNotNull {
                                             timeP4ConfigWork("layout.keydef.create", "ime") {
@@ -1270,11 +1269,11 @@ class TextKeyboard private constructor(
                             filterSourceOverride = metadataOnlyFilterSource)
                         val layoutArray = parseLayoutArray(rowsElement)
                         if (layoutArray != null) {
-                            val cacheKey = "${cacheKeyPrefix()}default:${variant.name}:$showLangSwitch:$lastRawModified:legacyUp=$legacyTargetIsUp"
+                            val cacheKey = "${cacheKeyPrefix()}default:${variant.name}:$lastRawModified:legacyUp=$legacyTargetIsUp"
                             return cachedKeyDefLayout(cacheKey, "default") {
                                 layoutArray.map { rowElement ->
                                     timeP4ConfigWork("layout.key_json.row", "default") {
-                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray, showLangSwitch)
+                                        LayoutJsonUtils.parseKeyJsonArray(rowElement.jsonArray)
                                     }
                                         .mapNotNull {
                                             timeP4ConfigWork("layout.keydef.create", "default") {
@@ -1294,10 +1293,10 @@ class TextKeyboard private constructor(
             state.auxBarConfig = null
             state.auxBarKeys = emptyList()
             state.candidateFilterSource = metadataOnlyFilterSource ?: CandidateFilterSource()
-            return getDefaultLayout(showLangSwitch)
+            return getDefaultLayout()
         }
 
-        fun getDefaultLayout(showLangSwitch: Boolean = true): List<List<KeyDef>> {
+        fun getDefaultLayout(): List<List<KeyDef>> {
             return listOf(
                 listOf(
                     AlphabetKey("Q", "1"),
@@ -1336,7 +1335,7 @@ class TextKeyboard private constructor(
                 listOf(
                     LayoutSwitchKey("?123", ""),
                     CommaKey(0.1f, KeyDef.Appearance.Variant.Alternative),
-                    *if (showLangSwitch) arrayOf(LanguageKey()) else emptyArray(),
+                    LanguageKey(),
                     SpaceKey(),
                     SymbolKey(".", 0.1f, KeyDef.Appearance.Variant.Alternative),
                     ReturnKey()
@@ -1406,7 +1405,6 @@ class TextKeyboard private constructor(
         textKeysDirty = true
     }
 
-    private val showLangSwitchKey = AppPrefs.getInstance().keyboard.showLangSwitchKey
     private val spaceKeyLabelMode = AppPrefs.getInstance().keyboard.spaceKeyLabelMode
     private val swipeSymbolDirection = AppPrefs.getInstance().keyboard.swipeSymbolDirection
     private val punctuationPosition = ThemeManager.prefs.punctuationPosition
@@ -1422,16 +1420,6 @@ class TextKeyboard private constructor(
     private fun refreshLegacySwipeDirections() {
         cachedKeyDefLayouts.clear()
         reloadLayout()
-        ensureSpecialKeyViewsInitialized()
-    }
-
-    @Keep
-    private val showLangSwitchKeyListener = ManagedPreference.OnChangeListener<Boolean> { _, _ ->
-        // Clear cache when showLangSwitch setting changes
-        cachedKeyDefLayouts.clear()
-        // Reload layout to show/hide LanguageKey
-        reloadLayout()
-        // The rows were rebuilt; the cached view lookups no longer refer to this tree.
         ensureSpecialKeyViewsInitialized()
     }
 
@@ -1672,7 +1660,6 @@ class TextKeyboard private constructor(
     protected override fun currentLayoutSignature(): String {
         val json = textLayoutJson
         val currentIme = layoutState.ime
-        val showLangSwitch = AppPrefs.getInstance().keyboard.showLangSwitchKey.getValue()
         val imeName = currentIme?.uniqueName
         val displayName = currentIme?.displayName
         val subModeLabel = currentIme?.subMode?.label ?: ""
@@ -1730,7 +1717,6 @@ class TextKeyboard private constructor(
         }
         return buildString {
             append(branch)
-            append('|').append(showLangSwitch)
             append('|').append(contextKey)
             append('|').append(lastRawModified)
             append('|').append(legacySwipeTargetIsUp())
@@ -1937,7 +1923,6 @@ class TextKeyboard private constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         registerKeyboard(this)
-        showLangSwitchKey.registerOnChangeListener(showLangSwitchKeyListener)
         spaceKeyLabelMode.registerOnChangeListener(spaceKeyLabelModeListener)
         swipeSymbolDirection.registerOnChangeListener(swipeSymbolDirectionListener)
         punctuationPosition.registerOnChangeListener(punctuationPositionListener)
@@ -1947,7 +1932,6 @@ class TextKeyboard private constructor(
 
     override fun onDetachedFromWindow() {
         unregisterKeyboard(this)
-        showLangSwitchKey.unregisterOnChangeListener(showLangSwitchKeyListener)
         spaceKeyLabelMode.unregisterOnChangeListener(spaceKeyLabelModeListener)
         swipeSymbolDirection.unregisterOnChangeListener(swipeSymbolDirectionListener)
         punctuationPosition.unregisterOnChangeListener(punctuationPositionListener)
@@ -2109,16 +2093,22 @@ class TextKeyboard private constructor(
             is PopupAction.ShowKeyboardAction -> {
                 when (action.keyboard) {
                     is KeyDef.Popup.Keyboard.Preset -> {
-                        val label = action.keyboard.label
-                        if (label.length == 1 && label[0].isLetter())
-                            action.copy(
-                                keyboard = action.keyboard.copy(label = transformAlphabet(label))
-                            )
-                        else action
+                        val preset = action.keyboard
+                        val label = preset.label
+                        val letter = preset.reference == null && label.length == 1 && label[0].isLetter()
+                        action.copy(
+                            keyboard = if (letter) preset.copy(label = transformAlphabet(label), reference = label.lowercase()) else preset,
+                            schema = schemaIdFromSubModeIcon(layoutState.ime?.subMode?.icon.orEmpty()),
+                            shifted = isDisplayCapsOn()
+                        )
                     }
                     is KeyDef.Popup.Keyboard.Explicit -> action
                 }
             }
+            is PopupAction.ShowLongPressKeyboardAction -> action.copy(
+                schema = schemaIdFromSubModeIcon(layoutState.ime?.subMode?.icon.orEmpty()),
+                shifted = isDisplayCapsOn()
+            )
             else -> action
         }
         super.onPopupAction(newAction)
