@@ -26,9 +26,6 @@ interface ConfigProvider {
 
 object DefaultConfigProvider : ConfigProvider {
     override fun textKeyboardLayoutFile(): File? {
-        if (FcitxApplication.getInstance().isDirectBootMode) {
-            return UserConfigFiles.directBootTextKeyboardLayoutJson()?.takeIf { it.isFile }
-        }
         val profile = AppPrefs.getInstance().keyboard.textKeyboardLayoutProfile.getValue()
         return UserConfigFiles.textKeyboardLayoutJson(profile)
     }

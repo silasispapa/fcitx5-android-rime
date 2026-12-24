@@ -7,8 +7,12 @@ package org.fcitx.fcitx5.android.input.bar
 import org.fcitx.fcitx5.android.data.theme.barBackgroundDrawable
 
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
+import android.text.InputType
 import android.util.Log
 import android.util.Size
 import android.view.KeyEvent
@@ -41,6 +45,8 @@ import org.fcitx.fcitx5.android.core.FcitxEvent.CandidateListEvent
 import org.fcitx.fcitx5.android.core.InputMethodEntry
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardCategory
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardKeywords
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardUrlSuggestion
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
@@ -63,6 +69,7 @@ import org.fcitx.fcitx5.android.input.bar.KawaiiBarStateMachine.TransitionEvent.
 import org.fcitx.fcitx5.android.input.bar.ui.CandidateUi
 import org.fcitx.fcitx5.android.input.bar.ui.IdleUi
 import org.fcitx.fcitx5.android.input.bar.ui.TitleUi
+import org.fcitx.fcitx5.android.input.voice.SpeechRecognizerVoiceController
 import org.fcitx.fcitx5.android.input.voice.VoiceInputProviderManager
 import org.fcitx.fcitx5.android.input.dialog.VoiceInputPickerDialog
 import org.fcitx.fcitx5.android.input.config.ButtonIconFile
@@ -196,6 +203,66 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         return inlineSuggestionGeneration
     }
 
+    /**
+     * 正在展示的工具栏剪贴板建议所属条目。
+     *
+     * 聚焦浏览器地址栏时它和 [suggestedUrl] 一起被设置，点击建议直接上屏网址；
+     * 普通文本框里它只用来在长按时定位到对应条目。
+     */
+    private var clipboardSuggestionEntry: ClipboardEntry? = null
+
+    /** 聚焦地址栏时改用这条网址作建议（null 表示走普通剪贴板预览）。 */
+    private var suggestedUrl: String? = null
+
+    /** 当前输入框是否为浏览器地址栏；只在 [onStartInput] 更新。 */
+    private var addressField = false
+
+    /** 用户已经点过建议上屏的条目时间戳，避免同一条复制内容再次弹建议。 */
+    private var dismissedClipboardTimestamp: Long? = null
+
+    /**
+     * 地址栏专用建议：刚复制的文字里若带网址，就把工具栏提示换成那个网址。
+     *
+     * 与普通预览的差别是窗口固定为 [ClipboardKeywords.URL_TIMEOUT_MILLIS]：地址栏常驻，
+     * 过期网址留得越久越可能被误上屏。返回 false 时调用方按普通预览继续。
+     */
+    private fun refreshAddressSuggestion(entry: ClipboardEntry): Boolean {
+        if (scopeTornDown || !clipboardSuggestion.getValue() || !addressField ||
+            entry.isUriEntry() || entry.sensitive ||
+            entry.timestamp == dismissedClipboardTimestamp || clipboardItemTimeout.getValue() == 0
+        ) return false
+        val now = System.currentTimeMillis()
+        val url = ClipboardKeywords.recentUrl(entry.text, entry.timestamp, now) ?: return false
+        val remaining = ClipboardUrlSuggestion.remainingWindowMillis(entry.timestamp, now)
+            ?: return false
+        clipboardTimeoutJob?.cancel()
+        clipboardPreviewJob?.cancel()
+        clipboardSuggestionEntry = entry
+        suggestedUrl = url
+        idleUi.clipboardUi.preview.visibility = View.GONE
+        idleUi.clipboardUi.text.visibility = View.VISIBLE
+        idleUi.clipboardUi.text.text = ClipboardUrlSuggestion.previewText(url)
+        isClipboardFresh = true
+        clipboardTimeoutJob = service.lifecycleScope.launch {
+            delay(remaining)
+            clearClipboardSuggestion()
+            evalIdleUiState()
+        }
+        evalIdleUiState()
+        return true
+    }
+
+    private fun clearClipboardSuggestion() {
+        isClipboardFresh = false
+        clipboardSuggestionEntry = null
+        suggestedUrl = null
+        clipboardTimeoutJob?.cancel()
+        clipboardTimeoutJob = null
+        clipboardPreviewJob?.cancel()
+        clipboardPreviewJob = null
+        idleUi.clipboardUi.text.text = ""
+    }
+
     private var isClipboardFresh: Boolean = false
     private var isInlineSuggestionPresent: Boolean = false
 
@@ -219,6 +286,10 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             val generation = invalidateClipboardPreview()
             isClipboardFresh = false
             if (scopeTornDown || !clipboardSuggestion.getValue()) return@OnClipboardUpdateListener
+            // 地址栏优先：刚复制的文字里带网址时，提示直接变成那个网址
+            if (refreshAddressSuggestion(entry)) return@OnClipboardUpdateListener
+            clipboardSuggestionEntry = entry
+            suggestedUrl = null
             evalIdleUiState()
             if (entry.text.isEmpty()) return@OnClipboardUpdateListener
             clipboardPreviewJob = service.lifecycleScope.launch {
@@ -257,14 +328,24 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             if (!it) {
                 invalidateClipboardPreview()
                 isClipboardFresh = false
+                clipboardSuggestionEntry = null
+                suggestedUrl = null
                 evalIdleUiState()
             }
         }
 
     @Keep
     private val onClipboardTimeoutUpdateListener =
-        ManagedPreference.OnChangeListener<Int> { _, _ ->
-            when (idleUi.currentState) {
+        ManagedPreference.OnChangeListener<Int> { _, timeout ->
+            if (timeout == 0) {
+                clearClipboardSuggestion()
+                evalIdleUiState()
+            } else if (isClipboardFresh) {
+                // 地址栏建议的有效期固定为 15 秒，重算窗口而不是套用用户设置的时长
+                if (clipboardSuggestionEntry?.let(::refreshAddressSuggestion) != true) {
+                    launchClipboardTimeoutJob()
+                }
+            } else when (idleUi.currentState) {
                 IdleUi.State.Clipboard -> {
                     // renew timeout when clipboard suggestion is present
                     launchClipboardTimeoutJob()
@@ -407,9 +488,14 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private val switchToVoiceInputCallback = View.OnClickListener {
         Logx.i(LogTag.Voice,
             "toolbar voice click preferred=$preferredVoiceInput " +
+                "isSpeech=${SpeechRecognizerVoiceController.isSpeechId(preferredVoiceInput)} " +
                 "isProvider=${VoiceInputProviderManager.isProviderId(preferredVoiceInput)} " +
                 "subtype=${voiceInputSubtype != null}"
         )
+        if (SpeechRecognizerVoiceController.isSpeechId(preferredVoiceInput)) {
+            if (!isPasswordField) service.speechVoice.toggle()
+            return@OnClickListener
+        }
         if (VoiceInputProviderManager.isProviderId(preferredVoiceInput)) {
             if (VoiceInputProviderManager.isActive()) {
                 idleUi.showVoiceStatus(service.getString(R.string.voice_status_recognizing))
@@ -442,6 +528,10 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             if (VoiceInputProviderManager.isActive()) {
                 VoiceInputProviderManager.stop(service)
                 service.clearVoiceComposingText()
+                idleUi.hideVoiceStatus()
+            }
+            if (service.speechVoice.isActive()) {
+                service.speechVoice.cancel()
                 idleUi.hideVoiceStatus()
             }
             // The picker may have changed the enabled input methods or the preference, so drop
@@ -496,7 +586,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
     private var currentButtonsConfig: List<ConfigurableButton> = emptyList()
     private var currentToolbarToggleConfig: ConfigurableButton = ConfigurableButton("toolbar_toggle")
     private var currentHideKeyboardConfig: ConfigurableButton = ConfigurableButton("hide_keyboard")
-    
+
     private val idleUi: IdleUi
         get() {
             if (_idleUi == null) {
@@ -568,6 +658,9 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
             if (VoiceInputProviderManager.isActive()) {
                 ui.showVoiceStatus(service.getString(R.string.voice_status_recognizing))
                 VoiceInputProviderManager.finish(service)
+            } else if (service.speechVoice.isActive()) {
+                ui.showVoiceStatus(service.getString(R.string.voice_status_recognizing))
+                service.speechVoice.stop()
             } else {
                 ui.hideVoiceStatus()
             }
@@ -604,7 +697,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 )
                 true
             }
-            
+
             setOnLongClickListener("theme_toggle") {
                 restoreVirtualKeyboardMode()
                 ButtonAction.fromId("theme_toggle")?.onLongPress(
@@ -669,12 +762,35 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         }
         ui.clipboardUi.suggestionView.apply {
             setOnClickListener {
-                ClipboardManager.lastEntry?.let {
-                    if (it.isUriEntry()) {
-                        windowManager.attachWindow(ClipboardWindow(ClipboardCategory.Media))
-                    } else {
-                        service.commitText(it.text)
+                val suggestedEntry = clipboardSuggestionEntry
+                val url = suggestedUrl
+                // 点击必须使用显示时捕获的条目。过期计时器或新的剪贴板事件清掉它后，
+                // 不能再回读 lastEntry 把整段原文误提交到地址栏。
+                if (!isClipboardFresh || suggestedEntry == null) {
+                    clearClipboardSuggestion()
+                    evalIdleUiState()
+                    return@setOnClickListener
+                }
+                if (ClipboardManager.lastEntry?.id != suggestedEntry.id) {
+                    clearClipboardSuggestion()
+                    evalIdleUiState()
+                    return@setOnClickListener
+                }
+                if (url != null) {
+                    val currentUrl = ClipboardKeywords.recentUrl(
+                        suggestedEntry.text, suggestedEntry.timestamp, System.currentTimeMillis()
+                    )
+                    if (currentUrl != url) {
+                        clearClipboardSuggestion()
+                        evalIdleUiState()
+                        return@setOnClickListener
                     }
+                    service.commitText(url)
+                    dismissedClipboardTimestamp = suggestedEntry.timestamp
+                } else if (suggestedEntry.isUriEntry()) {
+                    windowManager.attachWindow(ClipboardWindow(ClipboardCategory.Media))
+                } else {
+                    service.commitText(suggestedEntry.text)
                 }
                 clipboardTimeoutJob?.cancel()
                 clipboardTimeoutJob = null
@@ -682,7 +798,7 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 evalIdleUiState()
             }
             setOnLongClickListener {
-                ClipboardManager.lastEntry?.let {
+                (clipboardSuggestionEntry ?: ClipboardManager.lastEntry)?.let {
                     org.fcitx.fcitx5.android.input.clipboard.ClipboardEditor.open(service, it.id)
                 }
                 true
@@ -1014,6 +1130,34 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         // callbacks (see VoiceInputProviderManager.releaseUiCallbacks). They capture idleUi
         // and the service, so leaving them installed after detach pinned the whole InputView
         // tree and made the *new* keyboard show no voice feedback at all.
+        val voiceStatus: (String) -> Unit = { s ->
+            idleUi.showVoiceStatus(s)
+            updateButtonsState()
+        }
+        // Shared callbacks for both kawaii bar button and space long-press.
+        val voiceReady: () -> Unit = {
+            idleUi.showVoiceStatus(service.getString(R.string.voice_status_listening))
+            updateButtonsState()
+        }
+        val voiceLevel: (Int) -> Unit = { rms -> idleUi.updateVoiceLevel(rms) }
+        val voiceFinished: () -> Unit = {
+            idleUi.hideVoiceStatus()
+            updateButtonsState()
+        }
+        val voiceError: (String) -> Unit = { msg ->
+            idleUi.hideVoiceStatus()
+            android.widget.Toast.makeText(service, msg, android.widget.Toast.LENGTH_SHORT).show()
+            updateButtonsState()
+        }
+        // Keep the keyboard on the layout the user was looking at across a voice session.
+        val voiceSessionStarted: () -> Unit = {
+            service.inputView?.onVoiceInputStarted()
+            updateButtonsState()
+        }
+        val voiceSessionEnded: () -> Unit = {
+            service.inputView?.onVoiceInputFinished()
+            updateButtonsState()
+        }
         VoiceInputProviderManager.setUiCallbacks(
             owner = this,
             floatingCommit = { text ->
@@ -1021,34 +1165,24 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
                 idleUi.showVoiceStatus(service.getString(R.string.voice_status_committed))
                 idleUi.hideVoiceStatus()
             },
-            // Shared callbacks for both kawaii bar button and space long-press.
-            status = { s ->
-                idleUi.showVoiceStatus(s)
-                updateButtonsState()
-            },
-            ready = {
-                idleUi.showVoiceStatus(service.getString(R.string.voice_status_listening))
-                updateButtonsState()
-            },
-            level = { rms -> idleUi.updateVoiceLevel(rms) },
-            finished = {
-                idleUi.hideVoiceStatus()
-                updateButtonsState()
-            },
-            error = { msg ->
-                idleUi.hideVoiceStatus()
-                android.widget.Toast.makeText(service, msg, android.widget.Toast.LENGTH_SHORT).show()
-                updateButtonsState()
-            },
-            // Keep the keyboard on the layout the user was looking at across a voice session.
-            sessionStarted = {
-                service.inputView?.onVoiceInputStarted()
-                updateButtonsState()
-            },
-            sessionEnded = {
-                service.inputView?.onVoiceInputFinished()
-                updateButtonsState()
-            }
+            status = voiceStatus,
+            ready = voiceReady,
+            level = voiceLevel,
+            finished = voiceFinished,
+            error = voiceError,
+            sessionStarted = voiceSessionStarted,
+            sessionEnded = voiceSessionEnded
+        )
+        // The SpeechRecognizer pipeline shares the same bar feedback and layout preservation.
+        service.speechVoice.setUiCallbacks(
+            owner = this,
+            status = voiceStatus,
+            ready = voiceReady,
+            level = voiceLevel,
+            finished = voiceFinished,
+            error = voiceError,
+            sessionStarted = voiceSessionStarted,
+            sessionEnded = voiceSessionEnded
         )
         IconThemeManager.addOnChangedListener(onIconThemeChangeListener)
         textProcessingJob?.cancel()
@@ -1076,8 +1210,11 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         invalidateInlineSuggestions()
         isClipboardFresh = false
         isInlineSuggestionPresent = false
+        clipboardSuggestionEntry = null
+        suggestedUrl = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) _idleUi?.inlineSuggestionsBar?.clear()
         VoiceInputProviderManager.releaseUiCallbacks(this)
+        service.speechVoice.releaseUiCallbacks(this)
         ClipboardManager.removeOnUpdateListener(onClipboardUpdateListener)
         clipboardSuggestion.unregisterOnChangeListener(onClipboardSuggestionUpdateListener)
         clipboardItemTimeout.unregisterOnChangeListener(onClipboardTimeoutUpdateListener)
@@ -1086,6 +1223,12 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
 
     override fun onStartInput(info: EditorInfo, capFlags: CapabilityFlags, restarting: Boolean) {
         invalidateInlineSuggestions()
+        addressField = ClipboardUrlSuggestion.isAddressField(info, ::isBrowserPackage)
+        // 换输入框绝不沿用上一条建议
+        if (suggestedUrl != null) clearClipboardSuggestion()
+        if (clipboardSuggestion.getValue()) {
+            ClipboardManager.lastEntry?.let(::refreshAddressSuggestion)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             idleUi.privateMode(info.imeOptions.hasFlag(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
         }
@@ -1099,6 +1242,25 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         refreshVoiceInputButton(reloadFromFile = true)
         evalIdleUiState()
     }
+
+    /**
+     * 包名是否浏览器。
+     *
+     * 部分浏览器（Via 等）把地址栏暴露成普通文本框 + GO 动作，只能靠「包名能处理 https
+     * 浏览意图」反推。网页表单、密码框、多行编辑器都不是 GO 形状，已被
+     * [ClipboardUrlSuggestion.looksLikeOmnibox] 排除；这里再要求 intent filter 不限定
+     * 数据 authority，只放行通用浏览器入口。
+     */
+    private fun isBrowserPackage(packageName: String): Boolean = runCatching {
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+            .setPackage(packageName)
+        context.packageManager.queryIntentActivities(
+            browserIntent, PackageManager.GET_RESOLVED_FILTER
+        ).any {
+            it.activityInfo.packageName == packageName && it.filter?.countDataAuthorities() == 0
+        }
+    }.getOrDefault(false)
 
     override fun onImeUpdate(ime: InputMethodEntry) {
         asciiMode = ime.uniqueName == DirectRimeInputMethodEntryCache.IME_ID &&
@@ -1115,7 +1277,13 @@ class KawaiiBarComponent : UniqueViewComponent<KawaiiBarComponent, FrameLayout>(
         // which are covered by onStartInput. Re-resolving on every Shift tap was wasted IPC.
         val preferred = preferredVoiceInput
         if (reloadFromFile || !voiceSubtypeResolved || voiceSubtypeResolvedFor != preferred) {
-            voiceInputSubtype = InputMethodUtil.findVoiceSubtype(preferred)
+            // SpeechRecognizer-based choices never switch the input method; no voice IME
+            // subtype needs to be resolved for them.
+            voiceInputSubtype = if (SpeechRecognizerVoiceController.isSpeechId(preferred)) {
+                null
+            } else {
+                InputMethodUtil.findVoiceSubtype(preferred)
+            }
             voiceSubtypeResolved = true
             voiceSubtypeResolvedFor = preferred
         }

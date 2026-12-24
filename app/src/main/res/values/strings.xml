@@ -134,6 +134,7 @@
     <string name="clipboard_category_local">本地</string>
     <string name="clipboard_category_media">媒体</string>
     <string name="clipboard_category_remote">其他设备</string>
+    <string name="clipboard_category_keywords">关键词</string>
     <string name="clipboard_entry_file">文件</string>
     <string name="clipboard_entry_file_named">文件 · %1$s</string>
     <string name="clear">清空</string>
@@ -390,7 +391,7 @@
     <string name="physical_keyboard_horizontal_candidate_bar">物理键盘使用水平候选栏</string>
     <string name="physical_keyboard_horizontal_candidate_bar_summary">使用物理键盘输入时，在底部显示 Kawaii 栏和水平候选栏</string>
     <string name="clipboard_suggestion">显示剪贴板提示</string>
-    
+
     <!-- Split keyboard settings (refactored) -->
     <string name="split_keyboard_enabled">自动分体键盘</string>
     <string name="split_keyboard_threshold">分体键盘阈值</string>
@@ -574,6 +575,7 @@
     <string name="edit_button_id_reserved">标识是保留的</string>
     <string name="edit_button_id_duplicate">标识已存在</string>
     <string name="edit_button_unknown_action">未知动作: %s</string>
+    <string name="direct_boot_action_unavailable">设备解锁前不可打开此功能。</string>
     <string name="delete_button_title">删除按钮</string>
     <string name="delete_button_confirm">删除此按钮？</string>
     <string name="popup_editor_add_mapping">添加菜单</string>
@@ -792,7 +794,7 @@
     <string name="upload">上传</string>
     <string name="split_words">分词</string>
     <string name="tokenized_clipboard">分词</string>
-    <string name="tokenized_clipboard_send">发送</string>
+    <string name="tokenized_clipboard_send">提交</string>
     <string name="tokenized_clipboard_select_all">全选</string>
     <string name="tokenized_clipboard_invert_selection">反选</string>
     <string name="tokenized_clipboard_clear_selection">取消选择</string>
@@ -892,7 +894,7 @@
     <string name="text_keyboard_layout_delete_file_discard_message">当前有未保存编辑，立即删除布局文件将丢失这些更改。</string>
     <string name="text_keyboard_layout_file_switched">已切换到：%1$s</string>
     <string name="text_keyboard_layout_preview">预览</string>
-    
+
     <!-- Common strings -->
     <string name="ok">确定</string>
     <string name="cancel">取消</string>
@@ -1169,6 +1171,8 @@
     <string name="qr_payload_type_popup">弹出预设</string>
     <string name="qr_payload_type_icon_theme">图标主题</string>
     <string name="icon_theme">图标主题</string>
+    <string name="icon_scale_percent">图标大小</string>
+    <string name="icon_scale_value">图标大小　%1$d%%</string>
     <string name="new_icon_theme">新建图标主题</string>
     <string name="edit_icon_theme">编辑图标主题</string>
     <string name="icon_theme_name_label">名称：</string>
@@ -1283,6 +1287,28 @@
     <string name="voice_error_audio_construct">AudioRecord 构造被拒绝：%s</string>
     <string name="voice_error_audio_not_init">AudioRecord 未初始化</string>
     <string name="voice_error_audio_start_failed">开始录音失败：%s</string>
+    <string name="voice_error_text_processing">请先结束文本处理再使用语音输入</string>
+    <string name="voice_error_direct_boot">解锁设备后再使用语音输入</string>
+
+    <!-- SpeechRecognizer 语音识别 -->
+    <string name="voice_engine_speech">系统语音识别</string>
+    <string name="voice_engine_speech_default">系统默认识别服务</string>
+    <string name="voice_engine_speech_default_format">系统默认识别服务 · 本次将使用 %s</string>
+    <string name="voice_speech_unavailable_not_installed">不可用：服务未安装或被停用</string>
+    <string name="voice_speech_unavailable_not_exported">不可用：该服务未对外开放</string>
+    <string name="voice_speech_unavailable_permission">不可用：该服务要求本应用未持有的权限</string>
+    <string name="voice_speech_unavailable_not_configured">不可用：系统未设置默认识别服务</string>
+    <string name="voice_speech_unavailable_not_service">不可用：系统默认项不是一个语音识别服务</string>
+    <string name="voice_state_permission_required">需要麦克风权限</string>
+    <string name="speech_error_no_speech">未检测到语音</string>
+    <string name="speech_error_no_match">没有识别到匹配内容</string>
+    <string name="speech_error_audio">录音出错</string>
+    <string name="speech_error_busy">识别服务繁忙</string>
+    <string name="speech_error_network">识别时网络出错</string>
+    <string name="speech_error_server">识别服务出错</string>
+    <string name="speech_error_language">当前语言暂不支持识别</string>
+    <string name="speech_error_generic">语音输入失败</string>
+    <string name="speech_error_unresponsive">语音服务无响应</string>
 
     <!-- 设置搜索 -->
     <string name="settings_search_hint">搜索设置项</string>
@@ -1420,7 +1446,7 @@
     <string name="js_voice_plugins_deleted">已移除 %1$s</string>
     <string name="js_voice_plugins_preferred_reset">它原是首选语音输入，该选项已被清空</string>
     <string name="js_voice_import">导入插件…</string>
-    <string name="js_voice_import_summary">选择语音或应用插件的 .js 文件</string>
+    <string name="js_voice_import_summary">选择语音、应用、服务或剪贴板同步插件的 .js 文件</string>
     <string name="js_voice_import_loading">正在识别插件…</string>
     <string name="js_voice_import_dialog_title">导入插件</string>
     <string name="js_voice_import_dialog_confirm">导入</string>
@@ -1435,10 +1461,33 @@
     <string name="js_voice_import_failed_too_large">脚本过大（上限 256 KiB）</string>
     <string name="js_voice_import_failed_load">脚本无法运行：%1$s</string>
     <string name="js_voice_import_failed_no_plugin">没有找到 foxy.plugin.register() 调用</string>
-    <string name="js_voice_import_failed_no_asr">脚本没有声明支持的语音、应用、服务或设置项</string>
+    <string name="js_voice_import_failed_no_asr">脚本没有声明支持的语音、应用、服务、剪贴板同步或设置项</string>
     <string name="js_voice_import_failed_invalid_id">插件 ID %1$s 不是合法 ID</string>
     <string name="js_voice_import_failed_reserved_id">插件 ID %1$s 已被内置插件占用</string>
     <string name="js_voice_import_failed_no_hosts">脚本没有声明任何合法域名</string>
+    <string name="js_voice_import_failed_invalid_sync">剪贴板同步声明无效：权限、设置键或生命周期回调不符合宿主契约</string>
+    <string name="js_clipboard_sync_title">剪贴板同步</string>
+    <string name="js_clipboard_sync_provider">选择剪贴板同步提供方</string>
+    <string name="js_clipboard_sync_picker_summary">仅保存明确选择的插件与当前源码；选择本身不授予权限，授权后由内置同步服务运行。暂停后可重新选择以恢复。</string>
+    <string name="keep_alive_notification_js_sync">插件剪贴板同步</string>
+    <string name="js_clipboard_sync_disabled">不启用剪贴板同步</string>
+    <string name="js_clipboard_sync_permissions">%1$s · 同步权限</string>
+    <string name="js_clipboard_sync_permissions_summary">按能力与当前活动端点的主机分别允许或撤销；不沿用 App、语音或服务的授权。</string>
+    <string name="js_clipboard_sync_allowed_item">已允许 · %1$s</string>
+    <string name="js_clipboard_sync_pending_item">未允许 · %1$s</string>
+    <string name="js_clipboard_sync_endpoint_host">端点主机：%1$s</string>
+    <string name="js_clipboard_sync_allow">允许此项</string>
+    <string name="js_clipboard_sync_revoke">撤销此项</string>
+    <string name="js_clipboard_sync_confirm">仅更改以下一项：\n%1$s\n\n插件：%2$s\n注册：%3$s\n源码 SHA-256：%4$s\n\n主机许可不代表网络或局域网许可。源码或活动端点改变后，本次确认将失效。</string>
+    <string name="js_clipboard_sync_saved">剪贴板同步选择或授权已保存</string>
+    <string name="js_clipboard_sync_stale">未保存：来源或端点已变化、尚未解锁，或存储失败。请重新打开后重试。</string>
+    <string name="js_clipboard_sync_no_permissions">当前没有可管理的同步权限或活动端点。</string>
+    <string name="js_clipboard_sync_cap_read">读取剪贴板</string>
+    <string name="js_clipboard_sync_cap_write">写入剪贴板</string>
+    <string name="js_clipboard_sync_cap_network">发送网络请求</string>
+    <string name="js_clipboard_sync_cap_lan">访问局域网</string>
+    <string name="js_clipboard_sync_cap_media">读取剪贴板媒体</string>
+    <string name="js_clipboard_sync_cap_background">执行后台同步任务</string>
     <string name="js_voice_import_failed_read">无法读取文件：%1$s</string>
     <string name="js_voice_import_failed_save">无法保存插件：%1$s</string>
     <string name="js_voice_plugins_delete_entry">移除这个插件</string>
@@ -1599,7 +1648,17 @@
     <string name="webdav_sync_nothing_unchanged">没有需要同步的内容（%1$d 个文件内容未变）</string>
     <string name="clipboard_extract_url">从复制的文字中提取网址</string>
     <string name="clipboard_extract_email">从复制的文字中提取电邮地址</string>
+    <string name="clipboard_extract_ip">从复制的文字中提取 IP 地址</string>
+    <string name="clipboard_extract_number">从复制的文字中提取数字与手机号</string>
     <string name="clipboard_extract_summary">每项另存为一条剪贴板记录</string>
+    <string name="clipboard_extract">提取</string>
+    <string name="clipboard_copy_all">复制全部</string>
+    <string name="clipboard_keyword_url">网址</string>
+    <string name="clipboard_keyword_email">电邮</string>
+    <string name="clipboard_keyword_ip">IP 地址</string>
+    <string name="clipboard_keyword_phone">手机号</string>
+    <string name="clipboard_keyword_number">数字</string>
+    <string name="clipboard_keyword_copied">已复制提取结果</string>
     <string name="clipboard_category_bar_expand">展开剪贴板分类栏</string>
     <string name="clipboard_category_bar_collapse">收起剪贴板分类栏</string>
     <string name="theme_standalone_bar">独立圆角顶栏背景</string>

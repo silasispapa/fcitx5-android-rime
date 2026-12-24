@@ -7,6 +7,7 @@
     <string name="js_app_shortcut_missing">无法确定要打开的 JS 应用，请在“JS 工具”中重新选择。</string>
     <string name="js_app_select_all_failed">当前输入框无法全选，请手动选择文字后打开工具。</string>
     <string name="js_app_shortcut_password">密码输入框中不可使用 JS 应用。</string>
+    <string name="js_app_direct_boot">设备解锁前不可使用 JS 应用。</string>
     <string name="youdao_free_translate">有道翻译（网页版）</string>
     <string name="bilibili_translate">哔哩哔哩翻译</string>
     <string name="js_app_none">请先导入 JS 应用插件。</string>
@@ -19,9 +20,12 @@
     <string name="js_app_commit">插入确认的文本</string>
     <string name="js_app_network">向已授权域名发送请求</string>
     <string name="js_app_credentials">查看已配置密钥的名称（不读取密钥内容）</string>
+    <string name="js_app_clipboard">写入系统剪贴板</string>
+    <string name="js_app_lan">访问本机局域网内的设备（仅私有地址）</string>
+    <string name="js_app_background">在后台唤醒已选的剪贴板同步提供方</string>
     <string name="js_app_endpoint_message">是否允许此插件连接 %1$s？\n\n文本和配置的 API 密钥将发送到此域名，不会跟随重定向。</string>
     <string name="js_app_revoke">撤销应用能力授权</string>
-    <string name="js_app_revoke_summary">下次使用前重新询问编辑器访问和网络请求权限。</string>
+    <string name="js_app_revoke_summary">下次使用前重新询问编辑器、剪贴板写入和网络请求权限。</string>
     <string name="js_app_switch_tools">切换工具</string>
     <string name="js_app_open_dropdown">打开下拉选项</string>
     <string name="js_app_switch_to">切换到%1$s</string>

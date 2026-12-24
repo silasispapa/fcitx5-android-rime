@@ -8,13 +8,11 @@ import android.graphics.Bitmap
 import android.graphics.PointF
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.util.LruCache
 import android.util.Patterns
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.ViewConfiguration
-import android.widget.PopupMenu
 import androidx.core.net.toUri
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
@@ -26,13 +24,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardKeywordType
+import org.fcitx.fcitx5.android.data.clipboard.ClipboardKeywords
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
 import org.fcitx.fcitx5.android.data.theme.Theme
-import org.fcitx.fcitx5.android.utils.DeviceUtil
-import org.fcitx.fcitx5.android.utils.item
+import org.fcitx.fcitx5.android.input.popup.ThemedPopupMenu
 import org.fcitx.fcitx5.android.utils.loadThumbnailBitmap
 import org.fcitx.fcitx5.android.utils.queryFileName
-import splitties.resources.styledColor
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -42,6 +40,11 @@ abstract class ClipboardAdapter(
     private val maskSensitive: Boolean,
     private val colors: ClipboardColors = ClipboardColors.keyboard(theme),
     private val onStartPinnedDrag: ((ViewHolder) -> Boolean)? = null,
+    private val menuColors: ThemedPopupMenu.Colors = ThemedPopupMenu.Colors(
+        background = theme.backgroundColor,
+        text = theme.keyTextColor,
+        highlight = theme.keyPressHighlightColor,
+    ),
 ) : PagingDataAdapter<ClipboardEntry, ClipboardAdapter.ViewHolder>(diffCallback) {
 
     companion object {
@@ -102,9 +105,48 @@ abstract class ClipboardAdapter(
                 }
             }
         }
+
+        /**
+         * Label for a URI entry in the clipboard list.
+         *
+         * Entries may point at another app's URI (staging failed and the original URI was kept,
+         * or clipboard sync imported it). Its provider can be unexported, have a revoked grant,
+         * or be dead; querying it throws `SecurityException` instead of returning null. This runs
+         * on the main thread in [onBindViewHolder], so degrade to the URI's last path segment.
+         */
+        internal fun compactUriLabel(context: Context, entry: ClipboardEntry): String {
+            if (entry.type.startsWith("image/")) return ""
+            val uri = runCatching { Uri.parse(entry.text) }.getOrNull()
+            val fileName = uri?.let { resolveUriFileName(context, it) }
+            return if (fileName.isNullOrBlank()) {
+                context.getString(R.string.clipboard_entry_file)
+            } else {
+                context.getString(R.string.clipboard_entry_file_named, fileName)
+            }
+        }
+
+        internal fun resolveUriFileName(context: Context, uri: Uri): String? {
+            return when (uri.scheme) {
+                "content" -> safeQueryFileName(context, uri) ?: uri.lastPathSegment ?: uri.path
+                "file" -> uri.lastPathSegment ?: uri.path
+                else -> uri.lastPathSegment ?: uri.path
+            }?.let { Uri.decode(it).substringAfterLast('/').substringAfterLast(':') }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        }
+
+        private fun safeQueryFileName(context: Context, uri: Uri): String? =
+            try {
+                context.contentResolver.queryFileName(uri)
+            } catch (e: Exception) {
+                // Provider not exported / grant revoked / process dead: never let this escape
+                // the RecyclerView binding path.
+                null
+            }
     }
 
-    private var popupMenu: PopupMenu? = null
+    private var popupMenu: ThemedPopupMenu? = null
+    private var extractPopup: ClipboardExtractPopup? = null
 
     internal data class PinnedMove(val id: Int, val adjacentId: Int, val after: Boolean)
 
@@ -132,8 +174,9 @@ abstract class ClipboardAdapter(
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val entry = getItem(pagingPosition(position)) ?: return
         with(holder.entryUi) {
+            root.tag = entry.id
             val displayText = if (entry.isUriEntry()) {
-                compactUriLabel(ctx, entry)
+                ClipboardAdapter.compactUriLabel(ctx, entry)
             } else {
                 excerptText(entry.text, entry.sensitive && maskSensitive)
             }
@@ -232,83 +275,130 @@ abstract class ClipboardAdapter(
         linkUri: Uri?,
         searchQuery: String?,
         dialNumber: String?,
-        splittableText: String?
+        splittableText: String?,
     ) {
-        val popup = PopupMenu(anchor.context, anchor)
-        val menu = popup.menu
-        val iconTint = anchor.context.styledColor(android.R.attr.colorControlNormal)
+        val context = anchor.context
         val isUriEntry = entry.isUriEntry()
         val imageUri = entry.viewableImageUri()
-
-        if (!isUriEntry) {
-            menu.item(android.R.string.paste, R.drawable.ic_baseline_content_paste_24, iconTint) {
-                onPaste(entry)
+        val items = buildList {
+            if (!isUriEntry) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(android.R.string.paste),
+                    onClick = { onPaste(entry) },
+                    iconRes = R.drawable.ic_baseline_content_paste_24
+                ))
             }
-        }
-        if (entry.pinned) {
-            menu.item(R.string.remove_from_favorites, R.drawable.ic_outline_push_pin_24, iconTint) {
-                onUnpin(entry.id)
+            if (entry.pinned) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.remove_from_favorites),
+                    onClick = { onUnpin(entry.id) },
+                    iconRes = R.drawable.ic_outline_push_pin_24
+                ))
+            } else {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.add_to_favorites),
+                    onClick = { onPin(entry.id) },
+                    iconRes = R.drawable.ic_baseline_push_pin_24
+                ))
             }
-        } else {
-            menu.item(R.string.add_to_favorites, R.drawable.ic_baseline_push_pin_24, iconTint) {
-                onPin(entry.id)
+            if (!isUriEntry) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.edit),
+                    onClick = { onEdit(entry.id) },
+                    iconRes = R.drawable.ic_baseline_edit_24
+                ))
+            } else if (imageUri == null) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.open_link),
+                    onClick = { onOpenFile(entry) },
+                    iconRes = R.drawable.ic_baseline_language_24
+                ))
             }
-        }
-        if (!isUriEntry) {
-            menu.item(R.string.edit, R.drawable.ic_baseline_edit_24, iconTint) {
-                onEdit(entry.id)
+            add(ThemedPopupMenu.Item.Action(
+                label = context.getString(R.string.share),
+                onClick = { onShare(entry) },
+                iconRes = R.drawable.ic_baseline_share_24
+            ))
+            if (shouldShowUpload(entry)) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.upload),
+                    onClick = { onUpload(entry) },
+                    iconRes = R.drawable.ic_baseline_send_24
+                ))
             }
-        } else if (imageUri == null) {
-            menu.item(R.string.open_link, R.drawable.ic_baseline_language_24, iconTint) {
-                onOpenFile(entry)
+            if (splittableText != null) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.split_words),
+                    onClick = { onSplitText(splittableText) },
+                    iconRes = R.drawable.ic_baseline_spellcheck_24
+                ))
             }
-        }
-        menu.item(R.string.share, R.drawable.ic_baseline_share_24, iconTint) {
-            onShare(entry)
-        }
-        if (shouldShowUpload(entry)) {
-            menu.item(R.string.upload, R.drawable.ic_baseline_send_24, iconTint) {
-                onUpload(entry)
+            if (!isUriEntry && mayContainClipboardKeyword(entry.text)) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.clipboard_extract),
+                    onClick = { extractAndShowPopup(anchor, entry) },
+                    iconRes = R.drawable.ic_baseline_filter_list_24
+                ))
             }
-        }
-        if (splittableText != null) {
-            menu.item(R.string.split_words, R.drawable.ic_baseline_spellcheck_24, iconTint) {
-                onSplitText(splittableText)
+            imageUri?.let { uri ->
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.view_image),
+                    onClick = { onViewImage(uri) },
+                    iconRes = R.drawable.ic_baseline_image_24
+                ))
             }
-        }
-        imageUri?.let { uri ->
-            menu.item(R.string.view_image, R.drawable.ic_baseline_image_24, iconTint) {
-                onViewImage(uri)
+            if (linkUri != null) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.open_link),
+                    onClick = { onOpenLink(linkUri) },
+                    iconRes = R.drawable.ic_baseline_language_24
+                ))
             }
-        }
-        if (linkUri != null) {
-            menu.item(R.string.open_link, R.drawable.ic_baseline_language_24, iconTint) {
-                onOpenLink(linkUri)
+            if (searchQuery != null) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.search),
+                    onClick = { onSearch(searchQuery) },
+                    iconRes = R.drawable.ic_baseline_search_24
+                ))
             }
-        }
-        if (searchQuery != null) {
-            menu.item(R.string.search, R.drawable.ic_baseline_search_24, iconTint) {
-                onSearch(searchQuery)
+            if (dialNumber != null) {
+                add(ThemedPopupMenu.Item.Action(
+                    label = context.getString(R.string.dial),
+                    onClick = { onDial(dialNumber) },
+                    iconRes = R.drawable.ic_baseline_call_24
+                ))
             }
+            add(ThemedPopupMenu.Item.Action(
+                label = context.getString(R.string.delete),
+                onClick = { onDelete(entry.id) },
+                iconRes = R.drawable.ic_baseline_delete_24
+            ))
         }
-        if (dialNumber != null) {
-            menu.item(R.string.dial, R.drawable.ic_baseline_call_24, iconTint) {
-                onDial(dialNumber)
-            }
-        }
-        menu.item(R.string.delete, R.drawable.ic_baseline_delete_24, iconTint) {
-            onDelete(entry.id)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !DeviceUtil.isSamsungOneUI && !DeviceUtil.isFlyme) {
-            popup.setForceShowIcon(true)
-        }
-        popup.setOnDismissListener {
-            if (it === popupMenu) popupMenu = null
-        }
+        lateinit var popup: ThemedPopupMenu
+        popup = ThemedPopupMenu(
+            context = context,
+            theme = theme,
+            preserveEditorFocus = true,
+            onDismiss = { if (popupMenu === popup) popupMenu = null },
+            colors = menuColors,
+        )
         popupMenu?.dismiss()
         popupMenu = popup
-        popup.show()
+        popup.show(anchor, items)
     }
+
+    private fun extractAndShowPopup(anchor: android.view.View, entry: ClipboardEntry) {
+        scope.launch(Dispatchers.Default) {
+            val keywords = ClipboardKeywords.extract(entry.text)
+            launch(Dispatchers.Main.immediate) {
+                if (!anchor.isAttachedToWindow || anchor.tag != entry.id || keywords.isEmpty()) return@launch
+                showExtractPopup(anchor, entry, keywords)
+            }
+        }
+    }
+
+    private fun mayContainClipboardKeyword(text: String): Boolean =
+        text.any { it.isDigit() || it == '@' || it == '.' || it == ':' || it == '+' || it == '-' }
 
     override fun onViewRecycled(holder: ViewHolder) {
         holder.thumbnailJob?.cancel()
@@ -362,6 +452,42 @@ abstract class ClipboardAdapter(
         scope.cancel()
         popupMenu?.dismiss()
         popupMenu = null
+        extractPopup?.dismiss()
+        extractPopup = null
+    }
+
+    /** 打开“提取”面板；面板里点一项直接上屏，另一个按钮复制全部结果。 */
+    private fun showExtractPopup(
+        anchor: android.view.View,
+        entry: ClipboardEntry,
+        keywords: Map<ClipboardKeywordType, List<String>>
+    ) {
+        popupMenu?.dismiss()
+        extractPopup?.dismiss()
+        lateinit var popup: ClipboardExtractPopup
+        popup = ClipboardExtractPopup(
+            anchor = anchor,
+            keywords = keywords,
+            maskValues = entry.sensitive && maskSensitive,
+            colors = colors,
+            onPick = { value -> onPaste(entry.copy(text = value)) },
+            onCopyAll = {
+                val copyOrder = listOf(
+                    ClipboardKeywordType.Url,
+                    ClipboardKeywordType.Email,
+                    ClipboardKeywordType.Ip,
+                    ClipboardKeywordType.Phone,
+                    ClipboardKeywordType.Number,
+                )
+                onCopyText(
+                    copyOrder.flatMap { keywords[it].orEmpty() }.joinToString("\n"),
+                    entry.sensitive,
+                )
+            },
+            onDismiss = { if (extractPopup === popup) extractPopup = null },
+        )
+        extractPopup = popup
+        if (!popup.show()) extractPopup = null
     }
 
     abstract fun onPaste(entry: ClipboardEntry)
@@ -392,32 +518,8 @@ abstract class ClipboardAdapter(
 
     abstract fun onDelete(id: Int)
 
-    private fun compactUriLabel(context: Context, entry: ClipboardEntry): String {
-        val uri = runCatching { Uri.parse(entry.text) }.getOrNull()
-        val fileName = uri?.let { resolveUriFileName(context, it) }
-        return if (entry.type.startsWith("image/")) {
-            ""
-        } else {
-            if (fileName.isNullOrBlank()) {
-                context.getString(R.string.clipboard_entry_file)
-            } else {
-                context.getString(R.string.clipboard_entry_file_named, fileName)
-            }
-        }
-    }
-
-    private fun resolveUriFileName(context: Context, uri: Uri): String? {
-        return when (uri.scheme) {
-            "content" -> context.contentResolver.queryFileName(uri)
-                ?: uri.lastPathSegment
-                ?: uri.path
-
-            "file" -> uri.lastPathSegment ?: uri.path
-            else -> uri.lastPathSegment ?: uri.path
-        }?.let { Uri.decode(it).substringAfterLast('/').substringAfterLast(':') }
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-    }
+    /** 把“提取”面板里的结果写回系统剪贴板。 */
+    open fun onCopyText(text: String, sensitive: Boolean) = Unit
 
     private fun ClipboardEntry.openableLinkUri(): Uri? {
         if (isUriEntry()) return null

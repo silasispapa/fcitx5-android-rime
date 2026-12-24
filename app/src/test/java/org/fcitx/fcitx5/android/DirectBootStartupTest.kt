@@ -16,9 +16,9 @@ import androidx.preference.PreferenceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.fcitx.fcitx5.android.core.DirectRimeConfig
 import org.fcitx.fcitx5.android.core.data.DataDescriptor
 import org.fcitx.fcitx5.android.core.data.DataHierarchy
@@ -31,23 +31,35 @@ import org.fcitx.fcitx5.android.data.theme.IconThemeManager
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
 import org.fcitx.fcitx5.android.input.config.UserConfigFiles
 import org.fcitx.fcitx5.android.input.config.DefaultConfigProvider
+import org.fcitx.fcitx5.android.input.config.ConfigProviders
+import org.fcitx.fcitx5.android.input.config.ButtonsLayoutConfig
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardContent
 import org.fcitx.fcitx5.android.input.font.DefaultFontProvider
+import org.fcitx.fcitx5.android.input.FcitxInputMethodService
+import org.fcitx.fcitx5.android.input.action.executeMacroSteps
 import org.fcitx.fcitx5.android.input.keyboard.AlphabetKey
+import org.fcitx.fcitx5.android.input.keyboard.MacroStep
 import org.fcitx.fcitx5.android.input.keyboard.TextKeyboard
 import org.fcitx.fcitx5.android.input.keyboard.TextKeyboardLayoutState
+import org.fcitx.fcitx5.android.input.popup.PopupComponent
+import org.fcitx.fcitx5.android.input.popup.PopupProfiles
+import org.fcitx.fcitx5.android.input.picker.SymbolCatalogs
+import org.fcitx.fcitx5.android.input.picker.SymbolCatalogType
+import org.fcitx.fcitx5.android.input.voice.js.JsApps
 import org.fcitx.fcitx5.android.testing.hostDatabaseContext
 import org.fcitx.fcitx5.android.utils.AppUtil
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowToast
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.io.File
@@ -147,10 +159,7 @@ class DirectBootStartupTest {
     }
 
     @After fun closeApplication() {
-        application?.directBootLayoutSync?.let { sync ->
-            sync.close()
-            runBlocking { sync.join() }
-        }
+        PopupComponent.invalidatePopupPresetCache()
         if (!startupComplete) {
             application?.coroutineScope?.cancel()
             return
@@ -193,8 +202,27 @@ class DirectBootStartupTest {
         val config = DirectRimeConfig(app.directBootAwareContext).apply { load() }
         assertEquals(app.directBootAwareContext.filesDir, config.root)
         assertTrue(config.user.listFiles().isNullOrEmpty())
+        val staleSnapshots = File(app.directBootAwareContext.filesDir, "direct_boot_keyboard").apply { mkdirs() }
+        File(staleSnapshots, "TextKeyboardLayout.json").writeText(
+            """{"default":[[{"type":"AlphabetKey","main":"z"}]]}"""
+        )
+        File(staleSnapshots, "PopupPreset.json").writeText("""{"a":["#"]}""")
+        assertNull(DefaultConfigProvider.textKeyboardLayoutFile())
         assertNull(UserConfigFiles.textKeyboardLayoutJson())
+        assertNull(UserConfigFiles.popupPresetJson())
+        assertNull(DefaultConfigProvider.popupPresetFile())
         assertNull(UserConfigFiles.fontsetJson())
+        assertNull(DefaultConfigProvider.buttonsLayoutConfigFile())
+        assertNull(ConfigProviders.fontsetFile())
+        assertNull(UserConfigFiles.symbolCatalogFile("symbols", "custom.json"))
+        val toolbar = ConfigProviders.readButtonsLayoutConfig<ButtonsLayoutConfig>()?.value
+            ?: ButtonsLayoutConfig.default()
+        assertEquals(ButtonsLayoutConfig.default(), toolbar)
+        assertEquals(UserConfigFiles.SYMBOL_CATALOG_BUILTIN,
+            SymbolCatalogs.selectedName(SymbolCatalogType.Symbols))
+        val popup = requireNotNull(PopupProfiles.load().resolve("a", "", false, "a"))
+        assertEquals(JsonPrimitive("A"), popup.first())
+        assertTrue(SymbolCatalogs.get(SymbolCatalogType.Symbols).groups.isNotEmpty())
         TextKeyboard.setPasswordDefaultLayout(true)
         try {
             val letters = TextKeyboard.getLayout(TextKeyboardLayoutState()).flatten()
@@ -237,29 +265,20 @@ class DirectBootStartupTest {
         assertFalse(device.contains("private_test_value"))
     }
 
-    @Test fun lockedStartupReadsTheActiveSnapshotWithoutCredentialStorageOrProfilePreferences() {
+    @Test fun directBootBlocksCredentialMacroAppActionsWithoutStartingActivitiesOrBridge() {
         val base = RuntimeEnvironment.getApplication()
-        val deviceContext = base.createDeviceProtectedStorageContext()
-        PreferenceManager.getDefaultSharedPreferences(deviceContext).edit()
-            .putString("text_keyboard_layout_profile", "stale-profile").commit()
-        val letters = "abcdefghijklmnopqrstuvwxyz"
-        val keys = letters.map { """{"type":"AlphabetKey","main":"$it","alt":"1"}""" }.joinToString(",")
-        val snapshot = File(deviceContext.filesDir, "direct_boot_keyboard/TextKeyboardLayout.json").apply {
-            parentFile!!.mkdirs()
-            // The custom default differs from built-in QWERTY; a schema layout must not win.
-            writeText("""{"rime":{"default":[[$keys]],"九键":[[{"type":"AlphabetKey","main":"x"}]]}}""")
-        }
         shadowOf(base.getSystemService(UserManager::class.java)).setUserUnlocked(false)
         val access = StorageAccess()
         val app = startApplication(StorageContext(base, access))
-        assertNull(app.directBootLayoutSync)
-        assertEquals(snapshot, DefaultConfigProvider.textKeyboardLayoutFile())
-        TextKeyboard.setPasswordDefaultLayout(true)
-        try {
-            val actual = TextKeyboard.getLayout(TextKeyboardLayoutState()).flatten()
-                .filterIsInstance<AlphabetKey>().joinToString("") { it.character.lowercase() }
-            assertEquals(letters, actual)
-        } finally { TextKeyboard.setPasswordDefaultLayout(false) }
+        assertTrue(app.isDirectBootMode)
+        val service = Robolectric.buildService(FcitxInputMethodService::class.java).get()
+        for (actionId in listOf("addon_list", "edit_buttons", "split_keyboard_calibration", "web_editor_bridge")) {
+            ShadowToast.reset()
+            executeMacroSteps(listOf(MacroStep.AppAction(actionId)), service, app)
+            assertNull("Action $actionId must not start an Activity in Direct Boot", shadowOf(app).nextStartedActivity)
+            assertEquals(app.getString(R.string.direct_boot_action_unavailable), ShadowToast.getTextOfLatestToast())
+        }
+        assertNull(org.fcitx.fcitx5.android.ui.main.settings.behavior.webeditor.ImeWebEditorBridgeServer.currentSession())
         assertTrue("CE reads: ${access.credentialReads}", access.credentialReads.isEmpty())
         assertEquals(0, access.externalReads)
     }
@@ -267,28 +286,6 @@ class DirectBootStartupTest {
     @Test @Config(sdk = [23]) fun androidMarshmallowDoesNotUseDeviceProtectedStorage() {
         val app = startApplication(StorageContext(RuntimeEnvironment.getApplication(), StorageAccess()))
         assertFalse(app.isDirectBootMode)
-        assertNull(app.directBootLayoutSync)
-        assertNull(UserConfigFiles.directBootTextKeyboardLayoutJson())
-    }
-
-    @Test fun malformedSnapshotKeysFallBackToBuiltinPasswordKeyboard() {
-        val base = RuntimeEnvironment.getApplication()
-        File(base.createDeviceProtectedStorageContext().filesDir,
-            "direct_boot_keyboard/TextKeyboardLayout.json").apply {
-            parentFile!!.mkdirs()
-            writeText("""{"rime":{"default":[[{"type":"AlphabetKey","main":"a","alt":""}]]}}""")
-        }
-        shadowOf(base.getSystemService(UserManager::class.java)).setUserUnlocked(false)
-        val access = StorageAccess()
-        startApplication(StorageContext(base, access))
-        TextKeyboard.setPasswordDefaultLayout(true)
-        try {
-            val actual = TextKeyboard.getLayout(TextKeyboardLayoutState()).flatten()
-                .filterIsInstance<AlphabetKey>().joinToString("") { it.character.lowercase() }
-            assertEquals("qwertyuiopasdfghjklzxcvbnm", actual)
-        } finally { TextKeyboard.setPasswordDefaultLayout(false) }
-        assertTrue(access.credentialReads.isEmpty())
-        assertEquals(0, access.externalReads)
     }
 
     @Test fun unlockingDuringReceiverRegistrationSelectsCredentialStorageImmediately() {
@@ -303,40 +300,19 @@ class DirectBootStartupTest {
         assertTrue(access.credentialReads.isEmpty())
     }
 
-    @Test fun placeholderOnlySnapshotFallsBackToBuiltinPasswordKeyboard() {
-        assertLockedPasswordLayout(
-            """{"rime":{"default":[[{"type":"PlaceholderKey"}]]}}""",
-            "qwertyuiopasdfghjklzxcvbnm"
-        )
-    }
-
-    @Test fun placeholderOnlyCandidateFallsThroughToAnInteractiveCustomLayout() {
-        assertLockedPasswordLayout(
-            """{"rime":{"default":[[{"type":"PlaceholderKey"}]]},
-                "default":[[{"type":"PlaceholderKey"},{"type":"AlphabetKey","main":"z","alt":"1"}]]}""",
-            "z"
-        )
-    }
-
-    private fun assertLockedPasswordLayout(snapshot: String, expectedLetters: String) {
+    @Test fun directBootBlocksJsAppConfigurationWithoutStartingCredentialActivity() {
         val base = RuntimeEnvironment.getApplication()
-        File(base.createDeviceProtectedStorageContext().filesDir,
-            "direct_boot_keyboard/TextKeyboardLayout.json").apply {
-            parentFile!!.mkdirs()
-            writeText(snapshot)
-        }
         shadowOf(base.getSystemService(UserManager::class.java)).setUserUnlocked(false)
         val access = StorageAccess()
-        startApplication(StorageContext(base, access))
-        TextKeyboard.setPasswordDefaultLayout(true)
-        try {
-            val letters = TextKeyboard.getLayout(TextKeyboardLayoutState()).flatten()
-                .filterIsInstance<AlphabetKey>().joinToString("") { it.character.lowercase() }
-            assertEquals(expectedLetters, letters)
-        } finally { TextKeyboard.setPasswordDefaultLayout(false) }
-        assertTrue(access.credentialReads.isEmpty())
+        val app = startApplication(StorageContext(base, access))
+        assertTrue(app.isDirectBootMode)
+        JsApps.configure(app)
+        assertNull(shadowOf(app).nextStartedActivity)
+        assertEquals(app.getString(R.string.js_app_direct_boot), ShadowToast.getTextOfLatestToast())
+        assertTrue("CE reads: ${access.credentialReads}", access.credentialReads.isEmpty())
         assertEquals(0, access.externalReads)
     }
+
 }
 
 /** Only process exit is intercepted; startup and the unlock receiver are production code. */

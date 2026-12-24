@@ -15,12 +15,8 @@ import android.net.Uri
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.PopupMenu
 import android.widget.Toast
 import androidx.annotation.Keep
-import androidx.core.text.bold
-import androidx.core.text.buildSpannedString
-import androidx.core.text.color
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.lifecycleScope
 import androidx.paging.Pager
@@ -48,6 +44,7 @@ import org.fcitx.fcitx5.android.clipboardsync.MainService
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardCategory
 import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
 import org.fcitx.fcitx5.android.data.clipboard.db.ClipboardEntry
+import org.fcitx.fcitx5.android.data.clipboard.plainTextClip
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.theme.ThemeManager
@@ -60,13 +57,14 @@ import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.State.Enab
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.State.Normal
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.TransitionEvent.ClipboardDbUpdated
 import org.fcitx.fcitx5.android.input.clipboard.ClipboardStateMachine.TransitionEvent.ClipboardListeningUpdated
+import org.fcitx.fcitx5.android.input.popup.ThemedPopupMenu
 import org.fcitx.fcitx5.android.utils.AppUtil
 import org.fcitx.fcitx5.android.utils.ClipboardSourceDeletionTarget
 import org.fcitx.fcitx5.android.utils.EventStateMachine
-import org.fcitx.fcitx5.android.utils.item
+import org.fcitx.fcitx5.android.utils.clipboardManager
+import org.fcitx.fcitx5.android.utils.settingsColor
 import org.fcitx.fcitx5.android.utils.styledColorOrDefault
 import splitties.dimensions.dp
-import splitties.resources.styledColor
 import splitties.views.dsl.core.withTheme
 import timber.log.Timber
 
@@ -93,6 +91,17 @@ internal class ClipboardContent(
         context.withTheme(if (searchMode) R.style.ThemeOverlay_FcitxSettings_Snackbar else R.style.InputViewSnackbarTheme)
     }
     private val colors = if (searchMode) ClipboardColors.panel(context) else ClipboardColors.keyboard(theme)
+    private val menuColors by lazy {
+        if (searchMode) ThemedPopupMenu.Colors(
+            background = context.settingsColor(com.google.android.material.R.attr.colorSurfaceContainer),
+            text = colors.text,
+            highlight = colors.ripple,
+        ) else ThemedPopupMenu.Colors(
+            background = theme.backgroundColor,
+            text = theme.keyTextColor,
+            highlight = theme.keyPressHighlightColor,
+        )
+    }
     private var snackbarInstance: Snackbar? = null
 
     private lateinit var stateMachine: EventStateMachine<ClipboardStateMachine.State, ClipboardStateMachine.TransitionEvent, ClipboardStateMachine.BooleanKey>
@@ -138,7 +147,8 @@ internal class ClipboardContent(
             context.dp(clipboardEntryRadius.toFloat()),
             clipboardMaskSensitive,
             colors,
-            onStartPinnedDrag = ::startPinnedDrag
+            onStartPinnedDrag = ::startPinnedDrag,
+            menuColors = menuColors,
         ) {
             override fun onPin(id: Int) {
                 service.lifecycleScope.launch { ClipboardManager.pin(id) }
@@ -266,6 +276,11 @@ internal class ClipboardContent(
                     ClipboardManager.delete(id)
                     showUndoSnackbar(id)
                 }
+            }
+
+            override fun onCopyText(text: String, sensitive: Boolean) {
+                context.clipboardManager.setPrimaryClip(plainTextClip(text, sensitive))
+                Toast.makeText(context, R.string.clipboard_keyword_copied, Toast.LENGTH_SHORT).show()
             }
 
             override fun onPaste(entry: ClipboardEntry) {
@@ -401,29 +416,48 @@ internal class ClipboardContent(
         }
     }
 
-    private var promptMenu: PopupMenu? = null
+    private var promptMenu: ThemedPopupMenu? = null
 
     private fun promptDeleteAll(selection: Filter, skipPinned: Boolean) {
-        promptMenu?.dismiss()
-        promptMenu = PopupMenu(context, ui.deleteAllButton).apply {
-            menu.add(buildSpannedString {
-                bold {
-                    color(context.styledColorOrDefault(android.R.attr.colorAccent, theme.genericActiveForegroundColor)) {
-                        append(context.getString(if (skipPinned) R.string.delete_all_except_pinned else R.string.delete_all_pinned_items))
+        val title = context.getString(
+            if (skipPinned) R.string.delete_all_except_pinned else R.string.delete_all_pinned_items
+        )
+        val titleColor = context.styledColorOrDefault(
+            android.R.attr.colorAccent,
+            theme.genericActiveForegroundColor
+        )
+        lateinit var popup: ThemedPopupMenu
+        popup = ThemedPopupMenu(
+            context = context,
+            theme = theme,
+            preserveEditorFocus = true,
+            onDismiss = { if (promptMenu === popup) promptMenu = null },
+            colors = menuColors,
+        )
+        val items = listOf(
+            ThemedPopupMenu.Item.Action(
+                label = title,
+                onClick = {},
+                enabled = false,
+                bold = true,
+                color = titleColor,
+            ),
+            ThemedPopupMenu.Item.Action(
+                label = context.getString(android.R.string.cancel),
+                onClick = {},
+            ),
+            ThemedPopupMenu.Item.Action(
+                label = context.getString(android.R.string.ok),
+                onClick = {
+                    if (selection == filter.value) service.lifecycleScope.launch {
+                        deleteEntries(selection.category, skipPinned)
                     }
-                }
-            }).isEnabled = false
-            menu.add(android.R.string.cancel)
-            menu.item(android.R.string.ok) {
-                if (selection == filter.value) service.lifecycleScope.launch {
-                    deleteEntries(selection.category, skipPinned)
-                }
-            }
-            setOnDismissListener {
-                if (it === promptMenu) promptMenu = null
-            }
-            show()
-        }
+                },
+            ),
+        )
+        promptMenu?.dismiss()
+        promptMenu = popup
+        popup.show(ui.deleteAllButton, items)
     }
 
     private val pendingDeleteIds = arrayListOf<Int>()
