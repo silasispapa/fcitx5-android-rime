@@ -14,7 +14,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28], application = Application::class)
+@Config(sdk = [30], application = Application::class)
 class JsAppClipboardWriteTest {
     @Test
     fun clipboardApiIsAvailableInAppAndHiddenFromVoiceAndClipboardSync() = runBlocking {
@@ -89,5 +89,38 @@ class JsAppClipboardWriteTest {
         assertEquals(4, checkedPermissions.size)
         assertTrue(checkedPermissions.all { it == JS_APP_CLIPBOARD_WRITE_PERMISSION })
         assertEquals(1, writes.size)
+    }
+
+    @Test
+    fun mediaPublishRequiresClipboardWriteAndForwardsOnlyWhenCurrent() = runBlocking {
+        var granted = false
+        var current = true
+        var active = true
+        val published = mutableListOf<Triple<ByteArray, String?, String?>>()
+        val writer = JsAppClipboardWriter(
+            sessionLock = Any(),
+            requirePermission = { check(granted) { "Permission denied" } },
+            ensureCurrent = { check(current) { "Editor session ended" } },
+            isCurrentSession = { active },
+            writePrimaryClip = {},
+            publishMediaImpl = { bytes, mime, name -> published += Triple(bytes, mime, name) },
+        )
+        val bytes = byteArrayOf(1, 2, 3)
+
+        assertTrue(runCatching { writer.publishMedia(bytes, "image/png", "x.png") }.isFailure)
+        assertTrue(published.isEmpty())
+        granted = true
+        writer.publishMedia(bytes, "image/png", "x.png")
+        assertEquals(1, published.size)
+        assertEquals(bytes.toList(), published.single().first.toList())
+        assertEquals("image/png", published.single().second)
+        assertEquals("x.png", published.single().third)
+
+        current = false
+        assertTrue(runCatching { writer.publishMedia(bytes, "image/png", "x.png") }.isFailure)
+        current = true
+        active = false
+        assertTrue(runCatching { writer.publishMedia(bytes, "image/png", "x.png") }.isFailure)
+        assertEquals(1, published.size)
     }
 }

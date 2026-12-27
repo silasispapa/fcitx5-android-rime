@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "rime-extensions.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -47,8 +48,8 @@ struct StrokeFake {
     RimeNotificationHandler notify = nullptr;
     void* notifyContext = nullptr;
 } sf;
-RimeApi strokeApi() {
-    RimeApi a{}; RIME_STRUCT_INIT(RimeApi, a);
+PublishedApi strokeApi() {
+    PublishedApi a{}; RIME_STRUCT_INIT(RimeApi, a);
     a.setup = [](RimeTraits*) {};
     a.initialize = [](RimeTraits*) {};
     a.finalize = [] {};
@@ -108,7 +109,6 @@ RimeApi strokeApi() {
     };
     a.free_commit = [](RimeCommit*) -> Bool { ++sf.freedCommits; sf.pendingCommit.clear(); return true; };
     a.clear_composition = [](RimeSessionId) { ++sf.cleared; sf.input.clear(); };
-    a.clear_tabs = [](RimeSessionId) -> Bool { ++sf.clearedTabs; return true; };
     a.commit_composition = [](RimeSessionId) -> Bool { ++sf.rawCommits; return true; };
     a.process_key = [](RimeSessionId, int sym, int mask) -> Bool {
         ++sf.keys;
@@ -147,6 +147,9 @@ RimeApi strokeApi() {
         return true;
     };
     a.candidate_list_end = [](RimeCandidateListIterator*) { ++sf.iteratorEnds; };
+    LegacyTabs tabs{};
+    tabs.clear = [](RimeSessionId) -> Bool { ++sf.clearedTabs; return true; };
+    rimeApiSetLegacyTabs(&a, tabs);
     return a;
 }
 Snapshot compose(Engine& engine, int64_t generation = 1) {
@@ -319,6 +322,35 @@ void testStrokeSequenceAndMissingApis() {
     value = engine.action(1, value.revision, 13, 0, "");
     STROKE_CHECK(!value.strokeAvailable);
     engine.stop();
+
+    sf = {};
+    PublishedApi evo = strokeApi();
+    rimeApiClearExtensions(&evo);
+    rimeApiSetHandler(&evo, kEvoGetCodeChoices,
+        [](RimeSessionId, RimeCodeChoice**, size_t*) -> Bool { return False; });
+    rimeApiSetHandler(&evo, kEvoFreeCodeChoices,
+        [](RimeCodeChoice*, size_t) {});
+    rimeApiSetHandler(&evo, kEvoEditCandidate,
+        [](RimeSessionId, size_t index, Bool local, const char* action) -> Bool {
+            if (!std::strcmp(action, "can_manual_up")) return !local && index == 3;
+            if (local || std::strcmp(action, "manual_up")) return False;
+            sf.edited = static_cast<int>(index);
+            return True;
+        });
+    Engine evoEngine(&evo); evoEngine.start(directory.path(), directory.path()); evoEngine.begin(1, "editor");
+    value = append(evoEngine, compose(evoEngine));
+    STROKE_CHECK(evoEngine.candidateEditMask(1, value.revision, 1, false) == (1 << 2));
+    STROKE_CHECK(evoEngine.candidateEditMask(1, value.revision, 1, true) == (1 << 2));
+    STROKE_CHECK(evoEngine.candidateEditMask(1, value.revision, 5, false) == 0 && sf.edited == -1);
+    value = evoEngine.action(1, value.revision, 14, 5, "manual_up");
+    STROKE_CHECK(!value.handled && sf.edited == -1 && value.strokeSequence == "h");
+    value = evoEngine.action(1, value.revision, 14, 1, "manual_up");
+    STROKE_CHECK(value.handled && sf.edited == 3 && value.strokeSequence.empty());
+    value = append(evoEngine, compose(evoEngine));
+    sf.input += "x";
+    value = evoEngine.action(1, value.revision, 15, 3, "manual_up");
+    STROKE_CHECK(!value.handled && sf.edited == 3 && value.strokeSequence.empty());
+    evoEngine.stop();
 }
 void testStrokeBoundedAndFailClosed() {
     sf = {}; auto api = strokeApi(); StrokeFixtureDirectory directory;

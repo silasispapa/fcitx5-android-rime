@@ -780,7 +780,9 @@ internal class AssistantPanel(context: Context, private val scope: CoroutineScop
                         retry.setOnClickListener { if (gate.current(ticket)) send(user, display ?: previousExplanation) }
                         viewport.post { if (gate.current(ticket)) viewport.smoothScrollTo(0, retry.bottom) }
                     }
-                    if (current && display != null) status.setText(R.string.assistant_explanation_only)
+                    if (current && display != null) status.setText(
+                        if (failure?.reason == "response_token_limit") R.string.assistant_error_response_token_limit
+                        else R.string.assistant_explanation_only)
                     else showError(error)
                 }
             } finally {
@@ -832,7 +834,7 @@ internal class AssistantPanel(context: Context, private val scope: CoroutineScop
         clearProposal()
         proposalView.addView(AssistantMarkdownView(ui).apply { setMarkdown(record.summary) }, block())
         proposalView.addView(AssistantMarkdownView(ui).apply {
-            setDiff(record.diff, if (workspace.kind == "rime") "yaml" else "json")
+            setDiff(record.diff, workspace.diffLanguage)
         }, block())
         proposalView.visibility = VISIBLE
     }
@@ -854,7 +856,7 @@ internal class AssistantPanel(context: Context, private val scope: CoroutineScop
             proposalView.addView(previewButton, block())
         }
         proposalView.addView(AssistantMarkdownView(ui).apply {
-            setDiff(value.proposal.diff, if (workspace.kind == "rime") "yaml" else "json")
+            setDiff(value.proposal.diff, workspace.diffLanguage)
         }, block())
         proposalApply = EditorUi.button(ui, R.string.assistant_reapply, tonal = true) {
             if (pending === value && value.applied) applyPending()

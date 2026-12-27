@@ -41,7 +41,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23, 35], qualifiers = "w360dp-h640dp-mdpi", application = FcitxApplication::class,
+@Config(sdk = [30, 35], qualifiers = "w360dp-h640dp-mdpi", application = FcitxApplication::class,
     shadows = [EditorApplicationShadow::class])
 class MacroAppActionTest {
     @Test fun missingAppTargetDoesNotLeaveADetachedSelectionInTheEditor() {
@@ -110,6 +110,7 @@ class MacroAppActionTest {
     @Test fun newlyOfferedActionsResolveThroughTheKeyboardExecutor() {
         val pickerIds = MacroEditorDialogFragment.APP_ACTION_IDS.toSet()
         val addedIds = listOf("settings_input_stats", "voice_input", "ai_assistant", "text_processing", "split_keyboard",
+            "key_alt_labels_toggle",
             "theme_toggle", "random_theme", "text_keyboard_layout_profiles", "settings_js_plugins",
             "settings_scheme_updates", "settings_data_backup")
         addedIds.forEach { id ->
